@@ -287,6 +287,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "windows")]
     fn secrets_in_credential_manager() {
+        let _alone = windows::alone();
         let service = format!("RSCode Test Secret Storage {}", std::process::id());
         let mut state = MainThreadSecretState { secrets: Secrets::CredentialManager { service } };
         check_flow(&mut state);
@@ -298,6 +299,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "windows")]
     fn secrets_larger_than_a_credential() {
+        let _alone = windows::alone();
         let service = format!("RSCode Test Large Secrets {}", std::process::id());
         let mut state = MainThreadSecretState { secrets: Secrets::CredentialManager { service } };
         // The two bytes of `\u{e9}` lie on both sides of the first 2560. The last value is a large one, for the deletes.

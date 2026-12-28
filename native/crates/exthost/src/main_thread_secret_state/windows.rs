@@ -20,12 +20,13 @@ const LOCK_TIMEOUT: u32 = 5000;
 
 pub fn get(service: &str, account: &str) -> Result<Option<String>> {
     // Read even without the lock: a secret that cannot be read signs the user out.
-    let _lock = Lock::new(service);
+    let lock = Lock::new(service);
     let Some((mut secret, parts)) = read(&target(service, account))? else { return Ok(None) };
     if let Some(Parts { slot, count }) = parts {
         for index in 0..count {
-            // secrets.ts `get`: a secret that no longer decrypts is no secret.
-            let Some((part, _)) = read(&part_target(service, account, slot, index))? else { return Ok(None) };
+            // secrets.ts `get`: a secret that no longer decrypts is no secret. Without the lock, another window may have
+            // just replaced it: that is an error.
+            let Some((part, _)) = read(&part_target(service, account, slot, index))? else { return lock.map(|_| None) };
             secret.extend(part);
         }
     }
@@ -241,6 +242,14 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// For the tests that store secrets, one at a time: among many calls at once, from any process and for any service,
+/// Credential Manager now and then misses a credential just written or returns one just removed.
+#[cfg(test)]
+pub(super) fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Each test has a service name of its own, so the user's secrets are never touched.
 #[cfg(test)]
 mod tests {
@@ -264,6 +273,7 @@ mod tests {
 
     #[test]
     fn a_failed_write_leaves_the_old_secret() {
+        let _alone = alone();
         let service = format!("RSCode Test Failed Write {}", std::process::id());
         let (old, new) = ("a".repeat(6000), "b".repeat(3000));
         set(&service, ACCOUNT, &old).unwrap();
@@ -284,6 +294,7 @@ mod tests {
 
     #[test]
     fn a_secret_with_a_lost_part_is_no_secret() {
+        let _alone = alone();
         let service = format!("RSCode Test Lost Part {}", std::process::id());
         set(&service, ACCOUNT, &"a".repeat(6000)).unwrap();
         assert!(remove(&part_target(&service, ACCOUNT, 0, 1)).unwrap());
@@ -295,6 +306,7 @@ mod tests {
 
     #[test]
     fn two_writers_leave_one_whole_secret() {
+        let _alone = alone();
         let service = format!("RSCode Test Two Writers {}", std::process::id());
         let secrets = ["a".repeat(6000), "b".repeat(9000)];
         std::thread::scope(|scope| {
@@ -316,6 +328,7 @@ mod tests {
 
     #[test]
     fn a_write_without_the_lock_fails() {
+        let _alone = alone();
         let service = format!("RSCode Test Locked {}", std::process::id());
         let secret = "a".repeat(6000);
         set(&service, ACCOUNT, &secret).unwrap();
@@ -327,6 +340,21 @@ mod tests {
         });
         drop(lock);
         assert!(get(&service, ACCOUNT).unwrap() == Some(secret));
+        assert!(delete(&service, ACCOUNT).unwrap());
+    }
+
+    #[test]
+    fn a_lost_part_without_the_lock_is_an_error() {
+        let _alone = alone();
+        let service = format!("RSCode Test Lost Part Locked {}", std::process::id());
+        set(&service, ACCOUNT, &"a".repeat(6000)).unwrap();
+        assert!(remove(&part_target(&service, ACCOUNT, 0, 1)).unwrap());
+        let lock = Lock::new(&service).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(get(&service, ACCOUNT).unwrap_err().kind(), ErrorKind::TimedOut));
+        });
+        drop(lock);
+        assert_eq!(get(&service, ACCOUNT).unwrap(), None);
         assert!(delete(&service, ACCOUNT).unwrap());
     }
 
