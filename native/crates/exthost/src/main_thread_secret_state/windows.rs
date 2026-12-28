@@ -6,19 +6,20 @@
 //! and names them in its comment, `parts:<slot>.<count>`. A new value goes to the slot the old one does not use and
 //! counts once the secret's own credential is written, so a write that fails leaves the old value.
 
-use std::io::{Error, Result};
+use std::io::{Error, ErrorKind, Result};
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NOT_FOUND, FILETIME, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NOT_FOUND, FILETIME, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Security::Credentials::{
     CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_ENTERPRISE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{CreateMutexExW, MUTEX_MODIFY_STATE, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject};
 
 const MAX_BLOB: usize = CRED_MAX_CREDENTIAL_BLOB_SIZE as usize;
 /// Milliseconds. A holder needs a few.
 const LOCK_TIMEOUT: u32 = 5000;
 
 pub fn get(service: &str, account: &str) -> Result<Option<String>> {
+    // Read even without the lock: a secret that cannot be read signs the user out.
     let _lock = Lock::new(service);
     let Some((mut secret, parts)) = read(&target(service, account))? else { return Ok(None) };
     if let Some(Parts { slot, count }) = parts {
@@ -32,7 +33,7 @@ pub fn get(service: &str, account: &str) -> Result<Option<String>> {
 }
 
 pub fn set(service: &str, account: &str, value: &str) -> Result<()> {
-    let _lock = Lock::new(service);
+    let _lock = Lock::new(service)?;
     let target = target(service, account);
     if value.len() <= MAX_BLOB {
         write(&target, account, value.as_bytes(), None)?;
@@ -57,7 +58,7 @@ pub fn set(service: &str, account: &str, value: &str) -> Result<()> {
 
 /// Whether a secret was there to delete.
 pub fn delete(service: &str, account: &str) -> Result<bool> {
-    let _lock = Lock::new(service);
+    let _lock = Lock::new(service)?;
     // The parts first: when one cannot be removed, the secret is still there for the next `delete`.
     remove_parts(service, account, None)?;
     remove(&target(service, account))
@@ -102,29 +103,29 @@ fn remove_parts(service: &str, account: &str, keep: Option<u8>) -> Result<()> {
     Ok(())
 }
 
-/// One window at a time reads or writes the secrets of a service, in this process or another: a named mutex. Where it
-/// cannot be had (an elevated RSCode made it, or its holder hangs) the call goes on without it: two writes of one
-/// secret at the same moment are rare, while a secret that cannot be read signs the user out.
+/// One window at a time reads or writes the secrets of a service, in this process or another: a named mutex. Without
+/// it a write could remove the parts that another window has just stored.
 struct Lock(HANDLE);
 
 impl Lock {
-    fn new(service: &str) -> Option<Self> {
+    fn new(service: &str) -> Result<Self> {
         let name = wide(&format!("Local\\{service}"));
+        // Not CreateMutexW, which asks for full access: an elevated RSCode's mutex gives the user's other processes less.
         // SAFETY: `name` is NUL-terminated UTF-16, alive for the call; null attributes are the default ones.
-        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        let mutex = unsafe { CreateMutexExW(std::ptr::null(), name.as_ptr(), 0, SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE) };
         if mutex.is_null() {
-            return None;
+            return Err(Error::last_os_error());
         }
-        // SAFETY: `mutex` is the open handle CreateMutexW returned.
-        match unsafe { WaitForSingleObject(mutex, LOCK_TIMEOUT) } {
+        // SAFETY: `mutex` is the open handle CreateMutexExW returned.
+        let error = match unsafe { WaitForSingleObject(mutex, LOCK_TIMEOUT) } {
             // Abandoned: the holder died, and this thread has the mutex.
-            WAIT_OBJECT_0 | WAIT_ABANDONED => Some(Lock(mutex)),
-            _ => {
-                // SAFETY: open, and not used after this.
-                unsafe { CloseHandle(mutex) };
-                None
-            }
-        }
+            WAIT_OBJECT_0 | WAIT_ABANDONED => return Ok(Lock(mutex)),
+            WAIT_TIMEOUT => Error::new(ErrorKind::TimedOut, "another RSCode window keeps the secrets locked"),
+            _ => Error::last_os_error(),
+        };
+        // SAFETY: open, and not used after this.
+        unsafe { CloseHandle(mutex) };
+        Err(error)
     }
 }
 
@@ -243,6 +244,13 @@ fn wide(text: &str) -> Vec<u16> {
 /// Each test has a service name of its own, so the user's secrets are never touched.
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::Foundation::{GENERIC_EXECUTE, GENERIC_READ};
+    use windows_sys::Win32::Security::{
+        ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid, InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        SetSecurityDescriptorDacl, WinWorldSid,
+    };
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
     use super::*;
 
     const ACCOUNT: &str = r#"{"extensionId":"pub.ext","key":"token"}"#;
@@ -304,5 +312,47 @@ mod tests {
         assert_eq!(parts(&service).len(), stored.len().div_ceil(MAX_BLOB), "only the parts of the last value");
         assert!(delete(&service, ACCOUNT).unwrap());
         assert_eq!(parts(&service), [""; 0]);
+    }
+
+    #[test]
+    fn a_write_without_the_lock_fails() {
+        let service = format!("RSCode Test Locked {}", std::process::id());
+        let secret = "a".repeat(6000);
+        set(&service, ACCOUNT, &secret).unwrap();
+        let lock = Lock::new(&service).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(set(&service, ACCOUNT, "short").unwrap_err().kind(), ErrorKind::TimedOut));
+            scope.spawn(|| assert_eq!(delete(&service, ACCOUNT).unwrap_err().kind(), ErrorKind::TimedOut));
+            scope.spawn(|| assert!(get(&service, ACCOUNT).unwrap().as_ref() == Some(&secret), "a read goes on without it"));
+        });
+        drop(lock);
+        assert!(get(&service, ACCOUNT).unwrap() == Some(secret));
+        assert!(delete(&service, ACCOUNT).unwrap());
+    }
+
+    /// An elevated process's default access list has read and execute access for the user's session, full access only for
+    /// administrators.
+    #[test]
+    fn the_mutex_of_an_elevated_window_is_no_obstacle() {
+        let service = format!("RSCode Test Elevated {}", std::process::id());
+        let name = wide(&format!("Local\\{service}"));
+        let (mut sid, mut sid_size) = ([0_u32; 17], 68);
+        let mut acl = [0_u32; 32];
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let descriptor_pointer = (&raw mut descriptor).cast();
+        let attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor_pointer, bInheritHandle: 0 };
+        // SAFETY: every pointer is to a local that outlives the calls, aligned and of the size passed; `name` is NUL-terminated.
+        let elevated = unsafe {
+            assert_ne!(CreateWellKnownSid(WinWorldSid, std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut sid_size), 0);
+            assert_ne!(InitializeAcl(acl.as_mut_ptr().cast::<ACL>(), size_of_val(&acl) as u32, ACL_REVISION), 0);
+            assert_ne!(AddAccessAllowedAce(acl.as_mut_ptr().cast(), ACL_REVISION, GENERIC_READ | GENERIC_EXECUTE, sid.as_mut_ptr().cast()), 0);
+            assert_ne!(InitializeSecurityDescriptor(descriptor_pointer, 1), 0);
+            assert_ne!(SetSecurityDescriptorDacl(descriptor_pointer, 1, acl.as_ptr().cast(), 0), 0);
+            CreateMutexW(&attributes, 0, name.as_ptr())
+        };
+        assert!(!elevated.is_null());
+        drop(Lock::new(&service).unwrap());
+        // SAFETY: open since CreateMutexW, and not used after this.
+        unsafe { CloseHandle(elevated) };
     }
 }
