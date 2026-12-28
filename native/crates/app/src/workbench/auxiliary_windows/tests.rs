@@ -80,6 +80,26 @@ fn move_editor_into_new_window_opens_a_part_with_the_editor(cx: &mut TestAppCont
     assert_eq!(cx.windows().len(), 1);
 }
 
+/// Claude Code runs it when its notification is clicked, with any window or none in front.
+#[gpui::test]
+fn switch_to_main_window_brings_it_to_the_front(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) = workbench_with("switch-main", &["a.txt", "b.txt"], cx);
+    let main_window = cx.update(|window, _| window.window_handle());
+    workbench.update(cx, |workbench, _| workbench.auxiliary_windows.main_window = Some(main_window));
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    let handle = editor_window(&workbench, cx);
+    let mut window_cx = VisualTestContext::from_window(handle, cx);
+    window_cx.update(|window, _| window.activate_window());
+    window_cx.run_until_parked();
+    assert_eq!(window_cx.update(|_, cx| cx.active_window()), Some(handle));
+    run(&workbench, "workbench.action.switchToMainWindow", &mut window_cx);
+    assert_eq!(cx.update(|_, cx| cx.active_window()), Some(main_window));
+    cx.deactivate_window();
+    assert_eq!(cx.update(|_, cx| cx.active_window()), None);
+    run(&workbench, "workbench.action.switchToMainWindow", cx);
+    assert_eq!(cx.update(|_, cx| cx.active_window()), Some(main_window));
+}
+
 /// Toggle Window Compact Mode relayouts the window, which clamps the 16px focus scroll back to 0.
 #[gpui::test]
 fn compact_mode_ends_the_new_empty_editor_windows_focus_scroll(cx: &mut TestAppContext) {

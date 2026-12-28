@@ -155,6 +155,15 @@ impl Workbench {
             }
             Outcome::done()
         });
+        // windowActions.ts `SwitchToMainWindowAction`: extensions run it from any window, to bring the workbench to the front.
+        self.commands.register("workbench.action.switchToMainWindow", |workbench, _, _, cx| {
+            if let Some(main_window) = workbench.auxiliary_windows.main_window {
+                cx.defer(move |cx| {
+                    let _ = main_window.update(cx, |_, window, _| window.activate_window());
+                });
+            }
+            Outcome::done()
+        });
         // auxiliaryEditorPart.ts: Toggle Window Compact Mode and the title bar's Turn On/Off Compact Mode.
         let compacts = [
             ("workbench.action.toggleCompactAuxiliaryWindow", None),
