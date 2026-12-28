@@ -1,0 +1,72 @@
+name: Fork tokenizer packages
+on:
+  push:
+    branches: ['ci/textmate']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  # The published packages, as they are, with the new check.
+  released:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, file: RSCode-1.151.0.6-linux-x64.tar.gz }
+          - { os: windows-latest, file: RSCode-1.151.0.6-win32-x64.zip }
+    name: released ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.eol lf && git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/setup
+        with:
+          upstream-mode: tests
+          save-rust-cache: false
+          build-exthost: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.151.0.6 -R rokartur/rscode -p '${{ matrix.file }}'
+          mkdir released
+          if [[ '${{ matrix.file }}' == *.zip ]]; then 7z x -bso0 -oreleased '${{ matrix.file }}'; else tar -xzf '${{ matrix.file }}' -C released --strip-components=1; fi
+          ls released
+      - run: APP=$PWD/released/rscode port/tools/linux/smoke
+  # This commit's package, built around a debug binary.
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, out: RSCode-linux-x64, exe: '' }
+          - { os: windows-latest, out: RSCode-win32-x64, exe: .exe }
+    name: package ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.eol lf && git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          save-rust-cache: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends squashfs-tools zsync patchelf dpkg-dev rpm zstd
+      - run: cd native && cargo build -p app --locked && mkdir -p target/release && cp 'target/debug/rscode${{ matrix.exe }}' target/release/
+      - if: runner.os == 'Linux'
+        run: port/tools/linux/package-linux
+        env:
+          LINUX_FORMAT: linux
+      - if: runner.os == 'Windows'
+        run: bun port/tools/windows/package-windows
+      - if: ${{ !cancelled() }}
+        run: |
+          app=native/target/${{ matrix.out }}/resources/app
+          ls -la $app/node_modules/vscode-textmate/ $app/node_modules/vscode-oniguruma/
+          du -shL $app/node_modules/vscode-textmate $app/node_modules/vscode-oniguruma
+          grep -n -A4 '^vscode-textmate [0-9]\|^vscode-oniguruma [0-9]\|^jschardet [0-9]' $app/ThirdPartyNotices.txt
+      - if: ${{ !cancelled() }}
+        run: APP=$PWD/native/target/${{ matrix.out }}/rscode port/tools/linux/smoke
