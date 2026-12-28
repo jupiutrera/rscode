@@ -1,0 +1,31 @@
+name: Fork color cycles
+on:
+  push:
+    branches: ['ci/1944-review2']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  FILE: native/crates/app/src/theme.rs
+jobs:
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [fix, before]
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          upstream-mode: tests
+          save-rust-cache: false
+          build-exthost: false
+      - if: matrix.check == 'before'
+        run: sed -i 's/keys.len() == MOST || //' "$FILE"; git diff "$FILE"; ! git diff --quiet "$FILE"
+      - run: cd native && xvfb-run -a -s '-screen 0 1600x1000x24' cargo test -p app --bins --locked --no-fail-fast -- contributed_color webviews_get
