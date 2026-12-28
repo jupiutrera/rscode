@@ -1,0 +1,31 @@
+name: Fork switch to main window
+on:
+  push:
+    branches: ['ci/switch-main']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  FILE: native/crates/app/src/workbench/auxiliary_windows.rs
+jobs:
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [fix, before]
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          upstream-mode: tests
+          save-rust-cache: false
+          build-exthost: false
+      - if: matrix.check == 'before'
+        run: sed -i 's/action.switchToMainWindow/action.missing/' "$FILE"; git diff "$FILE"; ! git diff --quiet "$FILE"
+      - run: cd native && xvfb-run -a -s '-screen 0 1600x1000x24' cargo test -p app --bins --locked --no-fail-fast -- auxiliary_windows
