@@ -654,6 +654,11 @@ impl Theme {
         self.extension_colors = Arc::new(extension_colors(extensions));
     }
 
+    /// The color ids that colorExtensionPoint.ts adds to the color registry.
+    pub fn extension_color_ids(&self) -> impl Iterator<Item = &str> {
+        self.extension_colors.keys().map(String::as_str)
+    }
+
     /// `ColorThemeData.setCustomColors` and `setCustomTokenColors`: the settings' values, then those of every
     /// `[theme id]` block matching this theme, with the token rules appended after the theme's own.
     pub fn set_customizations(&mut self, colors: &Value, token_colors: &Value) {
