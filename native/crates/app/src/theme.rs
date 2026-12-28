@@ -466,13 +466,14 @@ impl Theme {
         self.evaluate(&registry_default(key, self.kind))
     }
 
-    /// The color `id`, which the contributed color `key` has as its default. Contributed colors that lead back to
-    /// themselves have no color: upstream's `getColor` runs out of stack on them and throws, which here ends the app.
+    /// The color `id`, which the contributed color `key` has as its default. None when it leads back to `key` or is too
+    /// far away: upstream's `getColor` runs out of stack on those and throws, which here ends the app.
     fn referenced_color(&self, key: &str, id: &str) -> Option<Rgba> {
+        const MOST: usize = 32;
         thread_local! {
             static FOLLOWED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         }
-        if FOLLOWED.with_borrow(|keys| keys.iter().any(|followed| followed == key)) {
+        if FOLLOWED.with_borrow(|keys| keys.len() == MOST || keys.iter().any(|followed| followed == key)) {
             return None;
         }
         FOLLOWED.with_borrow_mut(|keys| keys.push(key.to_owned()));
@@ -2233,23 +2234,25 @@ mod tests {
         assert_eq!(hex(darken(color("#3794ff80"), 0.3)), "#0065d980");
     }
 
-    /// The webviews get every contributed color, so one that names itself must not end the app. The last one does so
-    /// through a core color: `editorInlayHint.typeForeground` has `editorInlayHint.foreground` as its default.
+    /// The webviews get every contributed color, so one that names itself, or the first of a very long row, must not end
+    /// the app. `editorInlayHint.foreground` names itself through a core color, whose default it is.
     #[test]
     fn contributed_colors_that_name_each_other_have_no_color() {
         let defaults = scan_extension(&Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults"), true).unwrap();
         let mut extension = defaults.clone();
         let color = |id: &str, default: &str| json!({ "id": id, "description": "", "defaults": { "dark": default, "light": default } });
-        extension.description = Arc::new(json!({ "contributes": { "colors": [
+        let mut colors = vec![
             color("ext.itself", "ext.itself"),
             color("ext.one", "ext.two"),
             color("ext.two", "ext.one"),
             color("ext.chain", "ext.end"),
             color("ext.end", "#010203"),
             color("editorInlayHint.foreground", "editorInlayHint.typeForeground"),
-        ] } }));
+        ];
+        colors.extend((0..20_000).map(|index| color(&format!("ext.far{index}"), &format!("ext.far{}", index + 1))));
+        extension.description = Arc::new(json!({ "contributes": { "colors": colors } }));
         let theme = load_theme(&[defaults, extension], "Dark Modern").unwrap();
-        for id in ["ext.itself", "ext.one", "ext.two", "editorInlayHint.foreground", "editorInlayHint.typeForeground"] {
+        for id in ["ext.itself", "ext.one", "ext.two", "editorInlayHint.foreground", "editorInlayHint.typeForeground", "ext.far0"] {
             assert_eq!(theme.color(id), None, "{id}");
         }
         assert_eq!(theme.color("ext.chain").map(hex).as_deref(), Some("#010203ff"));
