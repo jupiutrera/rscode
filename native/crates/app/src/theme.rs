@@ -1,6 +1,7 @@
 //! Color themes as `ColorThemeData` resolves them: the theme file's `include` chain merged, then the
 //! color registry default for every key the theme leaves out (src/vs/platform/theme/common/colorUtils.ts).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -459,10 +460,25 @@ impl Theme {
             // `parseColorValue`: a `#` value is a color, anything else the id of another color.
             return match defaults[index].as_deref()? {
                 hex if hex.starts_with('#') => parse_hex(hex),
-                id => self.resolve(id),
+                id => self.referenced_color(key, id),
             };
         }
         self.evaluate(&registry_default(key, self.kind))
+    }
+
+    /// The color `id`, which the contributed color `key` has as its default. Contributed colors that lead back to
+    /// themselves have no color: upstream's `getColor` runs out of stack on them and throws, which here ends the app.
+    fn referenced_color(&self, key: &str, id: &str) -> Option<Rgba> {
+        thread_local! {
+            static FOLLOWED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        if FOLLOWED.with_borrow(|keys| keys.iter().any(|followed| followed == key)) {
+            return None;
+        }
+        FOLLOWED.with_borrow_mut(|keys| keys.push(key.to_owned()));
+        let color = self.resolve(id);
+        FOLLOWED.with_borrow_mut(|keys| keys.pop());
+        color
     }
 
     /// `ColorThemeData.defines`: the theme file or a customization sets the color, `"default"` unsets it.
@@ -2215,6 +2231,28 @@ mod tests {
         assert_eq!(hex(less_prominent(color("#C9D0D9"), color("#F5F5F5"), 0.3, 0.6)), "#e0e4ea99");
         assert_eq!(hex(darken(color("#0060C0"), 0.3)), "#004386ff");
         assert_eq!(hex(darken(color("#3794ff80"), 0.3)), "#0065d980");
+    }
+
+    /// The webviews get every contributed color, so one that names itself must not end the app. The last one does so
+    /// through a core color: `editorInlayHint.typeForeground` has `editorInlayHint.foreground` as its default.
+    #[test]
+    fn contributed_colors_that_name_each_other_have_no_color() {
+        let defaults = scan_extension(&Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults"), true).unwrap();
+        let mut extension = defaults.clone();
+        let color = |id: &str, default: &str| json!({ "id": id, "description": "", "defaults": { "dark": default, "light": default } });
+        extension.description = Arc::new(json!({ "contributes": { "colors": [
+            color("ext.itself", "ext.itself"),
+            color("ext.one", "ext.two"),
+            color("ext.two", "ext.one"),
+            color("ext.chain", "ext.end"),
+            color("ext.end", "#010203"),
+            color("editorInlayHint.foreground", "editorInlayHint.typeForeground"),
+        ] } }));
+        let theme = load_theme(&[defaults, extension], "Dark Modern").unwrap();
+        for id in ["ext.itself", "ext.one", "ext.two", "editorInlayHint.foreground", "editorInlayHint.typeForeground"] {
+            assert_eq!(theme.color(id), None, "{id}");
+        }
+        assert_eq!(theme.color("ext.chain").map(hex).as_deref(), Some("#010203ff"));
     }
 
     /// colorExtensionPoint.ts: git's `gitDecoration.modifiedResourceForeground` default for dark themes, and a default
