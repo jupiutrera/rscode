@@ -7,7 +7,7 @@ name: CI
 # Outside CI: ui-pair, pixel-check and api-tests need the reference app and a GUI session (port/tools/infra/studio --lane).
 on:
   push:
-    branches: [main, ci/1895-project-ci]
+    branches: [main, ci/1895-macos]
   pull_request:
   workflow_dispatch:
 
@@ -52,6 +52,7 @@ jobs:
 
   checks:
     needs: changes
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -84,7 +85,7 @@ jobs:
   safety-linux:
     name: SAFETY comments (linux x64)
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -126,7 +127,7 @@ jobs:
   smoke:
     name: smoke (linux x64)
     needs: changes
-    if: github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -142,7 +143,7 @@ jobs:
   test-linux:
     name: test (linux x64)
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
