@@ -20,12 +20,13 @@ const LOCK_TIMEOUT: u32 = 5000;
 
 pub fn get(service: &str, account: &str) -> Result<Option<String>> {
     // Read even without the lock: a secret that cannot be read signs the user out.
-    let _lock = Lock::new(service);
+    let lock = Lock::new(service);
     let Some((mut secret, parts)) = read(&target(service, account))? else { return Ok(None) };
     if let Some(Parts { slot, count }) = parts {
         for index in 0..count {
-            // secrets.ts `get`: a secret that no longer decrypts is no secret.
-            let Some((part, _)) = read(&part_target(service, account, slot, index))? else { return Ok(None) };
+            // secrets.ts `get`: a secret that no longer decrypts is no secret. Without the lock, another window may have
+            // just replaced it: that is an error.
+            let Some((part, _)) = read(&part_target(service, account, slot, index))? else { return lock.map(|_| None) };
             secret.extend(part);
         }
     }
@@ -327,6 +328,20 @@ mod tests {
         });
         drop(lock);
         assert!(get(&service, ACCOUNT).unwrap() == Some(secret));
+        assert!(delete(&service, ACCOUNT).unwrap());
+    }
+
+    #[test]
+    fn a_lost_part_without_the_lock_is_an_error() {
+        let service = format!("RSCode Test Lost Part Locked {}", std::process::id());
+        set(&service, ACCOUNT, &"a".repeat(6000)).unwrap();
+        assert!(remove(&part_target(&service, ACCOUNT, 0, 1)).unwrap());
+        let lock = Lock::new(&service).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(get(&service, ACCOUNT).unwrap_err().kind(), ErrorKind::TimedOut));
+        });
+        drop(lock);
+        assert_eq!(get(&service, ACCOUNT).unwrap(), None);
         assert!(delete(&service, ACCOUNT).unwrap());
     }
 
