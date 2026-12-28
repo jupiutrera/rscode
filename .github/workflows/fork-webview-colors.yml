@@ -1,0 +1,33 @@
+name: Fork webview colors
+on:
+  push:
+    branches: ['ci/1944']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  FILE: native/crates/app/src/webview.rs
+jobs:
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [fix, no-extension-colors, every-dot]
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          upstream-mode: tests
+          save-rust-cache: false
+          build-exthost: false
+      - if: matrix.check == 'no-extension-colors'
+        run: sed -i 's/\.chain(theme\.extension_color_ids())//' "$FILE"; git diff "$FILE"; ! git diff --quiet "$FILE"
+      - if: matrix.check == 'every-dot'
+        run: sed -i "s/id\.replacen('\.', \"-\", 1)/id.replace('.', \"-\")/" "$FILE"; git diff "$FILE"; ! git diff --quiet "$FILE"
+      - run: cd native && xvfb-run -a -s '-screen 0 1600x1000x24' cargo test -p app --bins --locked --no-fail-fast -- webviews_get_the_colors set_running_extensions_reloads high_contrast_themes_export
