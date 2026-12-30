@@ -2,6 +2,7 @@
 //! models, recomputed when either changes) and diffEditorViewZones.ts `computeRangeAlignment` (the whitespace that
 //! keeps both sides aligned). Drawn by `workbench/diff_editor_view.rs`.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use diff::{DiffAlgorithm, DiffOptions, LineRange, LineRangeMapping, LinesDiff, R
 use gpui::Task;
 
 use crate::editor::folding::tracked;
-use crate::editor::{OpenEditor, Position, Selection, TextModel, split_query};
+use crate::editor::{OpenEditor, Position, SCROLL_BEYOND_LAST_COLUMN, Selection, TextDocument, TextModel, split_query, visible_column};
 
 pub mod unchanged_regions;
 
@@ -98,13 +99,28 @@ pub struct ComputedDiff {
     /// `IDocumentDiff.identical`.
     pub identical: bool,
     pub diff: LinesDiff,
+    /// `deleted_columns` with the original's version and tab size: the zones are placed on every render.
+    deleted_columns: Cell<Option<(u32, usize, f32)>>,
 }
 
 impl ComputedDiff {
     /// The diff of two texts of the models' `versions`, their lines ended by `\n`.
     pub fn of(original: &str, modified: &str, versions: (u32, u32), options: DiffOptions) -> Self {
         let lines = |text: &str| -> Vec<String> { text.split('\n').map(str::to_owned).collect() };
-        ComputedDiff { versions, shown: versions, options, identical: original == modified, diff: diff::compute_diff(&lines(original), &lines(modified), options) }
+        ComputedDiff { versions, shown: versions, options, identical: original == modified, diff: diff::compute_diff(&lines(original), &lines(modified), options), deleted_columns: Cell::default() }
+    }
+
+    /// `deleted_columns` of the diff, measured once for a version of the original.
+    pub fn deleted_columns(&self, original: &TextModel) -> f32 {
+        let (version, tab_size) = (original.version_id, original.document.indentation.tab_size);
+        match self.deleted_columns.get() {
+            Some((of, with, columns)) if (of, with) == (version, tab_size) => columns,
+            _ => {
+                let columns = deleted_columns(&self.diff, &original.document);
+                self.deleted_columns.set(Some((version, tab_size, columns)));
+                columns
+            }
+        }
     }
 
     /// Moves the ranges with the models' edits (`None` for a missing side) as diffEditorDecorations.ts's decorations
@@ -462,6 +478,14 @@ pub fn view_zones(diff: &LinesDiff, alignments: &[Alignment], side_by_side: bool
     zones
 }
 
+/// renderLines.ts `minWidthInPx` of `diff`'s inline deleted lines, in typical halfwidth characters: the widest line and
+/// `editor.scrollBeyondLastColumn`; 0 without deleted lines.
+pub fn deleted_columns(diff: &LinesDiff, original: &TextDocument) -> f32 {
+    let lines = diff.changes.iter().filter_map(|change| original.lines.get(change.original.start - 1..change.original.end - 1)).flatten();
+    let widest = lines.map(|line| visible_column(line, usize::MAX, original.indentation.tab_size)).max();
+    widest.map_or(0., |columns| columns as f32 + SCROLL_BEYOND_LAST_COLUMN)
+}
+
 /// diffEditorWidget.ts `mapToOtherSide`: `selection` of the side `mappings` map from, on the other side: the hull
 /// (`Range.plusRange`) of where its start and its end land.
 pub fn map_to_other_side(selection: Selection, mappings: &[LineRangeMapping]) -> Selection {
@@ -567,6 +591,21 @@ mod tests {
             view_zones(&diff, &alignments, false, 1.),
             vec![DiffZone { side: ZoneSide::Modified, after_line: 1, height: 2., content: ZoneContent::Deleted { original: LineRange::new(2, 4), change: 0 } }]
         );
+    }
+
+    /// renderLines.ts `maxCharsPerLine`: tabs go to their tab stop, a full-width character takes two columns.
+    #[test]
+    fn the_deleted_lines_are_as_wide_as_their_widest_line() {
+        let mut original = crate::editor::test_editor("a long line that stays\n\tdd\n\u{6f22}\u{5b57}\nb", "\n");
+        let modified = crate::editor::test_editor("a long line that stays\nb", "\n");
+        let text = |editor: &OpenEditor| editor.document().lines.join("\n");
+        let mut computed = ComputedDiff::of(&text(&original), &text(&modified), (1, 1), DiffOptions::default());
+        assert_eq!(computed.deleted_columns(&original.text_model()), 4. + 2. + 4.);
+        assert_eq!(ComputedDiff::of(&text(&modified), &text(&original), (1, 1), DiffOptions::default()).deleted_columns(&modified.text_model()), 0.);
+
+        original.execute_edits(vec![(Position::new(2, 2), Position::new(2, 2), "\u{6f22}".repeat(8), false)], None, crate::editor::EditReason::ApplyEdits);
+        computed.follow(Some(&original.text_model()), Some(&modified.text_model()));
+        assert_eq!(computed.deleted_columns(&original.text_model()), 20. + 4., "measured again after an edit of the original");
     }
 
     #[test]

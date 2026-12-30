@@ -575,9 +575,13 @@ impl Workbench {
             file.clear_layout();
             let rows = self.multi_diff_rows(file, side_by_side);
             if side_by_side {
-                file.place_layout(ZoneSide::Original, &rows, line_height, variant.placeholder_height);
+                file.place_layout(ZoneSide::Original, &rows, line_height, variant.placeholder_height, 0.);
             }
-            file.place_layout(ZoneSide::Modified, &rows, line_height, variant.placeholder_height);
+            let deleted_width = match (&file.diff, file.editor(ZoneSide::Original)) {
+                (Some(diff), Some(original)) if !side_by_side => diff.deleted_columns(&original.text_model()) * self.editors.viewport.char_width,
+                _ => 0.,
+            };
+            file.place_layout(ZoneSide::Modified, &rows, line_height, variant.placeholder_height, deleted_width);
             let file_height = self.multi_diff_file_height(file, side_by_side, line_height);
             content_spans.push((file_top + variant.editor_top, file_height - variant.header_height - variant.content_bottom_padding));
             file_top += file_height;
@@ -1791,6 +1795,7 @@ impl Workbench {
     /// (`_linesContent.setLeft`): the text, its guides and its character backgrounds move by the modified editor's
     /// scroll left, the margin and the sign stay.
     fn multi_diff_line(&self, file_index: usize, file: &FileDiff, model: Option<&OpenEditor>, index: usize, original_number: bool, metrics: EditorMetrics) -> Div {
+        // shortcut: a deleted file has no modified editor to scroll, upgrade with an empty model for it (multiDiffEditorViewModel.ts).
         let scroll_left = file.editor(ZoneSide::Modified).map_or(0., |editor| editor.scroll.left);
         let side = ZoneSide::Original;
         let line_number = index + 1;
@@ -1818,6 +1823,7 @@ impl Workbench {
                 scrolled = scrolled.child(div().absolute().top_0().left(px(x)).w(px(1.)).h_full().bg(self.color("editorIndentGuide.background1")));
             }
             let highlights = model.document().tokens.highlights(&self.theme, &self.languages, &model.document().lines, index, tab_size, self.bracket_pair_colorization(model));
+            // shortcut: a line longer than `stopRenderingLineAfter` is drawn whole, upgrade with `line_overflow` (viewLineRenderer.ts).
             scrolled = scrolled.child(div().debug_selector(move || format!("multi-diff-deleted-line-{file_index}-{line_number}")).absolute().top_0().left_0().whitespace_nowrap().child(StyledText::new(expand_tabs(text, tab_size)).with_highlights(highlights)));
         }
         let content = content.child(scrolled);

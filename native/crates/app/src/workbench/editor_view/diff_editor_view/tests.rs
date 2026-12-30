@@ -1125,3 +1125,45 @@ fn the_inline_deleted_lines_scroll_sideways_with_the_modified_editor(cx: &mut Te
     assert_eq!(after.left(), before.left() - gpui::px(200.), "the deleted line moves left by the scroll left");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// viewLayout.ts `_computeContentWidth` counts the `minWidthInPx` renderLines.ts gives the zone of the deleted lines:
+/// inline, the modified editor scrolls to the end of a deleted line longer than all of its own (rscode#1297).
+#[gpui::test]
+fn a_long_inline_deleted_line_scrolls_to_its_end(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("diff-inline-deleted-end", cx);
+    std::fs::write(dir.join("a.txt"), format!("one\n{}\nthree\n", "d".repeat(300))).unwrap();
+    std::fs::write(dir.join("b.txt"), "one\nthree\n").unwrap();
+    let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+    workbench.update(cx, |workbench, _| workbench.settings.lock().unwrap().update_value_derived("diffEditor.renderSideBySide", Some(&json!(false))).unwrap());
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![a, b], window, cx)));
+    draw(cx);
+    let start = cx.debug_bounds("diff-deleted-line-2").expect("the deleted line 2 is drawn in a view zone").left();
+
+    let viewport = workbench.update(cx, |workbench, cx| {
+        let viewport = workbench.editors.viewport;
+        assert!(workbench.editors.active_mut().unwrap().set_scroll(0., 1e9, viewport), "the deleted line is wider than the viewport");
+        workbench.editor_scrolled(cx);
+        viewport
+    });
+    draw(cx);
+    let left = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().scroll.left);
+    assert_eq!(left, (304. * viewport.char_width).trunc() - viewport.width.trunc(), "300 columns and `scrollBeyondLastColumn`");
+    let end = cx.debug_bounds("diff-deleted-line-2").expect("the deleted line 2 is drawn in a view zone").right();
+    assert!(end <= start + gpui::px(viewport.width - viewport.vertical_scrollbar_width), "the end of the deleted line is in view");
+
+    // Side by side the zone is a fill, and the modified editor has nothing to scroll to.
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings.lock().unwrap().update_value_derived("diffEditor.renderSideBySide", Some(&json!(true))).unwrap();
+        workbench.settings.lock().unwrap().update_value_derived("diffEditor.useInlineViewWhenSpaceIsLimited", Some(&json!(false))).unwrap();
+        cx.notify();
+    });
+    draw(cx);
+    let widths = workbench.read_with(cx, |workbench, _| (workbench.editors.active().unwrap().scroll_width(workbench.editors.viewport), workbench.editors.viewport.width));
+    assert_eq!(widths.0, widths.1);
+    std::fs::remove_dir_all(dir).unwrap();
+}

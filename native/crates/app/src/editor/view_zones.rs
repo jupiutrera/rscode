@@ -12,6 +12,8 @@ pub struct ViewZone {
     /// is `afterLineNumber` 0, above the first line.
     pub anchor: Option<Position>,
     pub height: f32,
+    /// `minWidthInPx`: the editor scrolls sideways at least this wide (`scroll_width`).
+    pub min_width: f32,
     /// The zone sits above its anchor's line instead (`afterLineNumber` of the line before, 0 above the first).
     pub before: bool,
     /// `ordinal: 0`: the zone goes before the zones of the default ordinal after the same line.
@@ -40,7 +42,7 @@ impl ZoneHeights {
 impl OpenEditor {
     pub fn add_view_zone(&mut self, anchor: Option<Position>, height: f32) -> u32 {
         let id = self.view_zones.iter().map(|zone| zone.id + 1).max().unwrap_or(1);
-        self.view_zones.push(ViewZone { id, anchor, height, before: false, first: false });
+        self.view_zones.push(ViewZone { id, anchor, height, min_width: 0., before: false, first: false });
         id
     }
 
@@ -48,7 +50,14 @@ impl OpenEditor {
     pub fn add_view_zone_first(&mut self, anchor: Option<Position>, height: f32) -> u32 {
         let id = self.view_zones.iter().map(|zone| zone.id + 1).max().unwrap_or(1);
         let index = self.view_zones.iter().position(|zone| !zone.first).unwrap_or(self.view_zones.len());
-        self.view_zones.insert(index, ViewZone { id, anchor, height, before: false, first: true });
+        self.view_zones.insert(index, ViewZone { id, anchor, height, min_width: 0., before: false, first: true });
+        id
+    }
+
+    /// A zone whose content is `min_width` pixels wide.
+    pub fn add_wide_view_zone(&mut self, anchor: Option<Position>, height: f32, min_width: f32) -> u32 {
+        let id = self.add_view_zone(anchor, height);
+        self.view_zones.last_mut().expect("just added").min_width = min_width;
         id
     }
 

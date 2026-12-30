@@ -440,8 +440,8 @@ impl FileDiff {
         }
     }
 
-    /// Places `side_layout` in `side`'s editor.
-    pub fn place_layout(&mut self, side: ZoneSide, rows: &[Row], line_height: f32, placeholder_height: f32) {
+    /// Places `side_layout` in `side`'s editor, whose zones hold content `min_width` pixels wide (the inline deleted lines).
+    pub fn place_layout(&mut self, side: ZoneSide, rows: &[Row], line_height: f32, placeholder_height: f32, min_width: f32) {
         let (zones, hidden) = self.side_layout(rows, side, &self.own_zones(side), line_height, placeholder_height);
         let (editor, placed) = match side {
             ZoneSide::Original => (self.original_editor.as_mut(), &mut self.placed_zones.0),
@@ -450,7 +450,7 @@ impl FileDiff {
         let Some(editor) = editor else { return };
         editor.folding.set_hidden_areas(hidden);
         for (after, height) in zones {
-            placed.push(editor.add_view_zone(after.checked_sub(1).map(|line| Position::new(line, 0)), height));
+            placed.push(editor.add_wide_view_zone(after.checked_sub(1).map(|line| Position::new(line, 0)), height, min_width));
         }
     }
 

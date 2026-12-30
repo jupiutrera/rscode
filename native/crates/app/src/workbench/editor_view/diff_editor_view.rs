@@ -411,10 +411,11 @@ impl Workbench {
                 };
                 let alignments = range_alignment(&computed.diff, &original.document().lines, side_by_side, &original_zones, &modified_zones, line_height);
                 input.zones = view_zones(&computed.diff, &alignments, side_by_side, line_height);
+                let deleted_width = if side_by_side { 0. } else { computed.deleted_columns(&original.text_model()) * self.editors.viewport.char_width };
                 let modified = self.editors.diff_modified_mut(&mut input.modified_editor, &input.modified).expect("found above");
                 for zone in input.zones.iter().filter(|zone| zone.side == ZoneSide::Modified) {
                     let anchor = zone.after_line.checked_sub(1).map(|line| Position::new(line, 0));
-                    let id = modified.add_view_zone(anchor, zone.height);
+                    let id = modified.add_wide_view_zone(anchor, zone.height, deleted_width);
                     input.placed_zones.push((id, zone.clone()));
                 }
                 self.place_unchanged_regions(&mut input);
@@ -927,6 +928,7 @@ impl Workbench {
             }
             let text = &original.document().lines[line_number - 1];
             let highlights = original.document().tokens.highlights(&self.theme, &self.languages, &original.document().lines, line_number - 1, tab_size, colorization);
+            // shortcut: a line longer than `stopRenderingLineAfter` is drawn whole, upgrade with `line_overflow` (viewLineRenderer.ts).
             scrolled = scrolled.child(div().debug_selector(move || format!("diff-deleted-line-{line_number}")).absolute().top_0().left_0().whitespace_nowrap().child(StyledText::new(expand_tabs(text, tab_size)).with_highlights(highlights)));
             let content = div().absolute().top_0().bottom_0().right_0().left(px(content_left)).overflow_hidden().children(self.line_background(ZoneSide::Original)).child(scrolled);
             let metrics = EditorMetrics { font_family: super::EDITOR_FONT, font_fallbacks: None, font_weight: gpui::FontWeight::NORMAL, font_size: 0., line_height, char_width, line_numbers: LineNumbers::Off, line_numbers_width: 0., decorations_width: 0., glyph_margin: true };

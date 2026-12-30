@@ -9,6 +9,7 @@ use super::{EditorMetrics, LineNumbers, Workbench};
 use crate::editor::Reveal;
 use crate::workbench::model_events::Cursor;
 use crate::commands::Outcome;
+use crate::diff_editor::deleted_columns;
 use crate::editor::{OpenEditor, PeekOwner, Position, Selection, VerticalReveal, Viewport};
 use crate::menus::{MenuAction, MenuId};
 use crate::workbench::hover::HoverOptions;
@@ -232,6 +233,7 @@ impl Workbench {
         let original = &entry.quick_diffs[change.provider].original;
         let Some(original) = self.editors.model(&original.scheme, &original.path) else { return };
         let diff = inline_diff(original, editor);
+        let deleted_width = deleted_columns(&diff, &original.document()) * viewport.char_width;
         let model_id = editor.model_id;
         let editor_lines = (viewport.height / viewport.line_height).floor() as usize;
         let height_in_lines = (change_height(&change) + 2 + 6).min(editor_lines / 3);
@@ -248,7 +250,7 @@ impl Workbench {
                 editor.add_view_zone(Some(position), height)
             }
         };
-        let deleted_zones = self.show_quick_diff_editor(&key, &diff, old.map(|widget| widget.deleted_zones));
+        let deleted_zones = self.show_quick_diff_editor(&key, &diff, deleted_width, old.map(|widget| widget.deleted_zones));
         self.reveal_quick_diff_change(&change, height);
         // The picker's items: one command per quick diff of the model (`QuickDiffPickerBaseAction`).
         let quick_diff_count = self.quick_diffs.entries.get(&key).map_or(0, |entry| entry.quick_diffs.len());
@@ -271,8 +273,8 @@ impl Workbench {
     }
 
     /// `_fillBody` and `diffEditor.setModel`: the embedded inline diff editor (`EmbeddedDiffEditorWidget`) edits the
-    /// model `key` itself, with `diff`'s deleted lines in its view zones.
-    fn show_quick_diff_editor(&mut self, key: &(String, std::path::PathBuf), diff: &diff::LinesDiff, old_zones: Option<Vec<(u32, usize)>>) -> Vec<(u32, usize)> {
+    /// model `key` itself, with `diff`'s deleted lines, `deleted_width` pixels wide, in its view zones.
+    fn show_quick_diff_editor(&mut self, key: &(String, std::path::PathBuf), diff: &diff::LinesDiff, deleted_width: f32, old_zones: Option<Vec<(u32, usize)>>) -> Vec<(u32, usize)> {
         let line_height = self.editors.viewport.line_height;
         let peek = self.editors.show_in_peek_editor(PeekOwner::QuickDiff, &key.0, &key.1, || unreachable!("the outer editor's model is open"));
         for (zone, _) in old_zones.unwrap_or_default() {
@@ -281,7 +283,7 @@ impl Workbench {
         let mut deleted_zones = Vec::new();
         for (index, mapping) in diff.changes.iter().enumerate().filter(|(_, mapping)| !mapping.original.is_empty()) {
             let anchor = (mapping.modified.start - 1).checked_sub(1).map(|line| Position::new(line, 0));
-            deleted_zones.push((peek.editor.add_view_zone(anchor, mapping.original.len() as f32 * line_height), index));
+            deleted_zones.push((peek.editor.add_wide_view_zone(anchor, mapping.original.len() as f32 * line_height, deleted_width), index));
         }
         deleted_zones
     }
@@ -313,8 +315,9 @@ impl Workbench {
         let Some(original) = self.quick_diffs.entries.get(&key).map(|entry| &entry.quick_diffs[widget.provider].original) else { return };
         let Some(original) = self.editors.model(&original.scheme, &original.path) else { return };
         let diff = inline_diff(original, editor);
+        let deleted_width = deleted_columns(&diff, &original.document()) * self.editors.viewport.char_width;
         let old_zones = std::mem::take(&mut self.quick_diffs.widget.as_mut().expect("checked above").deleted_zones);
-        let deleted_zones = self.show_quick_diff_editor(&key, &diff, Some(old_zones));
+        let deleted_zones = self.show_quick_diff_editor(&key, &diff, deleted_width, Some(old_zones));
         let widget = self.quick_diffs.widget.as_mut().expect("checked above");
         (widget.diff, widget.deleted_zones) = (diff, deleted_zones);
         cx.notify();
@@ -991,6 +994,38 @@ mod tests {
         assert_ne!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().model_id), embedded);
         run("closeQuickDiff", cx);
         assert!(workbench.read_with(cx, |workbench, _| workbench.editors.peek_editor(PeekOwner::QuickDiff).is_none()));
+    }
+
+    /// viewLayout.ts `_computeContentWidth` counts the `minWidthInPx` renderLines.ts gives the zone of the deleted
+    /// lines: the embedded editor scrolls to the end of a deleted line longer than all of its own (rscode#1297).
+    #[gpui::test]
+    fn the_quick_diff_peek_scrolls_to_the_end_of_a_long_deleted_line(cx: &mut gpui::TestAppContext) {
+        let original = format!("one\n{}\nthree", "d".repeat(300));
+        let (workbench, cx) = quick_diff_window(cx, "deleted-end", "one\nTWO\nthree", &[("", &original, QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        let run = |command: &'static str, args: Vec<Value>, cx: &mut gpui::VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, args, window, cx)));
+            cx.run_until_parked();
+        };
+        let columns = |cx: &mut gpui::VisualTestContext| {
+            workbench.read_with(cx, |workbench, _| {
+                let embedded = workbench.editors.peek_editor(PeekOwner::QuickDiff).expect("the peek is shown");
+                let viewport = workbench.code_editor_viewport(embedded.model_id);
+                embedded.scroll_width(viewport) / viewport.char_width
+            })
+        };
+        run("editor.action.dirtydiff.next", Vec::new(), cx);
+        assert_eq!(columns(cx).round(), 304., "300 columns and `scrollBeyondLastColumn`");
+        run("toggleQuickDiffWidgetFocus", Vec::new(), cx);
+        run("cursorTop", Vec::new(), cx);
+        // An edit in the changed line leaves the changes as they were (`refresh_quick_diff_editor`), one above them does not.
+        for (moved, lines) in [("cursorDown", "one\nxTWO\nthree"), ("cursorTop", "xone\nxTWO\nthree")] {
+            run(moved, Vec::new(), cx);
+            run("type", vec![json!({ "text": "x" })], cx);
+            cx.executor().advance_clock(std::time::Duration::from_millis(200));
+            cx.run_until_parked();
+            assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.peek_editor(PeekOwner::QuickDiff).map(|peek| peek.document().lines.join("\n"))).as_deref(), Some(lines), "the peek stays and shows the edit");
+            assert_eq!(columns(cx).round(), 304., "after {moved} and its edit");
+        }
     }
 
     /// #349944: quickDiffWidget.ts `_fillBody` no longer pins `verticalScrollbarSize` to 14, the embedded diff editor
