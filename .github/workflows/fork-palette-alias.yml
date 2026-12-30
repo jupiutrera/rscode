@@ -1,0 +1,114 @@
+name: Fork palette alias
+on:
+  push:
+    branches: ['ci/1994']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - run: bun port/tools/ledger/ledger-check.ts
+      - if: ${{ !cancelled() }}
+        run: bun test port/tools extensions/builtin port/node-pty
+      - if: ${{ !cancelled() }}
+        run: bun port/tools/ci/docs-check.ts
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          upstream-mode: source
+          save-rust-cache: false
+      - run: cd native && cargo clippy --workspace --all-targets --locked -- -D warnings
+  suite:
+    name: suite ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/2, 2/2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          upstream-mode: tests
+          save-rust-cache: false
+      - run: cd native && rustup target add wasm32-wasip2
+      - env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/port/tools/ci/test-shard
+          TEST_SHARD: ${{ matrix.shard }}
+        run: cd native && xvfb-run -a -s '-screen 0 1600x1000x24' cargo test --workspace --locked --no-fail-fast --lib --bins --tests
+      - if: matrix.shard == '1/2' && !cancelled()
+        run: bun port/tools/translation/readme-translation.ts --inventory --pack extensions/builtin/language-pack-nb/translations/main.i18n.json > /tmp/inventory.jsonl; grep commandPickAriaLabelWithKeybinding /tmp/inventory.jsonl
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          upstream-mode: tests
+          save-rust-cache: false
+          build-exthost: false
+      - run: cd native && cargo test -p app --bins --locked --no-fail-fast -- command_palette quick_access view_containers
+  # Each takes one piece of the change out: green when the named test fails.
+  undone:
+    name: undone ${{ matrix.piece }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - piece: detail
+            file: workbench/quick_access.rs
+            edit: '/^                detail: pick\.detail,$/d'
+            test: command_palette_finds_a_translated_command_by_its_english_title
+          - piece: aria-label
+            file: workbench/quick_access.rs
+            edit: '/^                aria_label: Some(aria_label\.into()),$/d'
+            test: command_palette_finds_a_translated_command_by_its_english_title
+          - piece: highlights
+            file: quick_input.rs
+            edit: 's/detail_highlights: item\.detail_highlights\.clone(),/detail_highlights: vec![],/'
+            test: command_palette_finds_a_translated_command_by_its_english_title
+          - piece: container-title
+            file: workbench/view_containers.rs
+            edit: 's/container\.and_then(built_in_container_title)/None::<\&str>/'
+            test: translated_view_commands_keep_their_english_titles
+          - piece: view-alias
+            file: workbench/view_containers.rs
+            edit: 's/menu\.push(item\.with_alias(.*));$/menu.push(item);/'
+            test: translated_view_commands_keep_their_english_titles
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          upstream-mode: tests
+          save-rust-cache: false
+          build-exthost: false
+      - env:
+          FILE: native/crates/app/src/${{ matrix.file }}
+          EDIT: ${{ matrix.edit }}
+        run: sed -i "$EDIT" "$FILE"; git diff "$FILE"; ! git diff --quiet "$FILE"
+      - env:
+          TEST: ${{ matrix.test }}
+        run: |
+          cd native
+          xvfb-run -a -s '-screen 0 1600x1000x24' cargo test -p app --bins --locked --no-fail-fast -- "$TEST" 2>&1 | tee /tmp/out.txt || true
+          grep -E "$TEST.* FAILED" /tmp/out.txt
