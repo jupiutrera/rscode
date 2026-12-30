@@ -100,6 +100,52 @@ fn command_palette_runs_an_extension_command_and_remembers_it(cx: &mut TestAppCo
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// rscode#1994: a translated window lists a command typed by its English title, which is the row's detail. A screen
+/// reader reads the label and the keybinding, not the detail (`toCommandPick`).
+#[gpui::test]
+fn command_palette_finds_a_translated_command_by_its_english_title(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-palette-alias-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let title = json!({ "value": "列出项目以在新窗口中打开", "original": "List Projects to Open in New Window" });
+    let category = json!({ "value": "项目管理器", "original": "Project Manager" });
+    let extension = ScannedExtension {
+        id: "port.projects".into(),
+        location: dir.clone(),
+        description: json!({ "contributes": { "commands": [{ "command": "port.projects", "title": title, "category": category }] } }).into(),
+    };
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/platform/action/common/actionCommonCategories": { "preferences": "首选项" },
+        "vs/workbench/contrib/themes/browser/themes.contribution": { "selectTheme.label": "颜色主题" }
+    }));
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
+        workbench.quick_access.menu = command_palette::menu(&[extension]);
+        workbench
+    });
+    cx.run_until_parked();
+    let mut find = |filter: &str, label: &str| {
+        cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-p"));
+        cx.simulate_input(filter);
+        let row = workbench.read_with(cx, |workbench, _| {
+            let input = workbench.quick_inputs.current().unwrap();
+            let row = input.order.iter().map(|row| &input.rows[*row]).find(|row| row.item.label == label).unwrap_or_else(|| panic!("{filter}: {label}"));
+            (row.item.detail.clone(), row.label_highlights.clone(), row.detail_highlights.clone(), row.item.aria_label.as_deref().map(str::to_owned))
+        });
+        cx.simulate_keystrokes("escape");
+        row
+    };
+    let label = "项目管理器: 列出项目以在新窗口中打开";
+    let detail = Some("Project Manager: List Projects to Open in New Window".to_owned());
+    assert_eq!(find("pmow", label), (detail.clone(), vec![], vec![0..1, 8..9, 34..35, 46..47], Some(label.to_owned())));
+    assert_eq!(find("打开", label), (detail, vec![17..19], vec![], Some(label.to_owned())));
+    let primary = if matches!(crate::keybindings::OS, crate::keybindings::Os::Macintosh) { "Command" } else { "Control" };
+    assert_eq!(find("color theme", "首选项: 颜色主题"), (Some("Preferences: Color Theme".into()), vec![], vec![13..24], Some(format!("首选项: 颜色主题, {primary}+K {primary}+T"))));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn go_to_line_previews_the_line_and_restores_the_view_on_escape(cx: &mut TestAppContext) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();

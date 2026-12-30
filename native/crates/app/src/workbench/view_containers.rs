@@ -15,6 +15,7 @@ use super::hover::HoverOptions;
 use super::layout::Part;
 use super::search_view::SideBarView;
 use super::tree_view::static_id;
+use super::view_locations::built_in_container_title;
 use super::view_panes::{FILE_VIEW, OUTLINE_VIEW, PaneContainer, TIMELINE_VIEW};
 use crate::command_palette::MenuItem;
 use crate::commands::Outcome;
@@ -233,7 +234,8 @@ impl Workbench {
             let (key, verb) = if container.location == Part::SideBar { ("vs/workbench/services/views/browser/viewsService#show view", "Show {0}") } else { ("vs/workbench/services/views/browser/viewsService#toggle view", "Toggle {0}") };
             let title = crate::nls::localize_key(Some(key), verb).replace("{0}", &container.title);
             let category = crate::nls::localize_key(Some("vs/platform/action/common/actionCommonCategories#view"), "View").into_owned();
-            self.quick_access.menu.push(MenuItem { id: id.into(), title, category: Some(category), description: None, when: enabled.clone(), precondition: enabled, source: None });
+            let item = MenuItem { id: id.into(), title, category: Some(category), alias: None, description: None, when: enabled.clone(), precondition: enabled, source: None };
+            self.quick_access.menu.push(item.with_alias(Some("View"), &verb.replace("{0}", &container.title)));
         }
         for view in &self.tree_views.views {
             let id = view.id;
@@ -246,9 +248,12 @@ impl Workbench {
                 self.tree_views.command_registrations.insert(command.clone(), registration);
             }
             // viewsService.ts `registerFocusViewAction`: "Focus on {0} View", its default container's title as category.
-            let category = self.tree_view_default_container(&view.container).map(|(container, _)| crate::nls::localize_in(container, &self.container_title(container)).into_owned());
+            let container = self.tree_view_default_container(&view.container).map(|(container, _)| container);
+            let category = container.map(|container| self.container_title(container));
+            let original = container.and_then(built_in_container_title).map(str::to_owned).or_else(|| category.clone());
             let title = crate::nls::localize_key(Some("vs/workbench/services/views/browser/viewsService#focus view"), "Focus on {0} View").replace("{0}", &view.name);
-            self.quick_access.menu.push(MenuItem { id: command, title, category, description: None, when: view.when.clone(), precondition: None, source: None });
+            let item = MenuItem { id: command, title, category, alias: None, description: None, when: view.when.clone(), precondition: None, source: None };
+            self.quick_access.menu.push(item.with_alias(original.as_deref(), &format!("Focus on {} View", view.name)));
         }
     }
 

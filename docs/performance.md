@@ -139,7 +139,7 @@ The machine is shared, and its load changes a time by about 30%. `port/tools/per
 | Scroll frames | `cargo gc test --release -p app -- --ignored scroll_frame_time --nocapture --test-threads=1` | A median, p95, or p99 is 8 ms or more. The same filter runs `app/src/workbench/scroll_frame_time.rs::terminal_typing_frame_time`, which fails at p95 of 16 ms or more |
 | Render counts | `port/tools/checks/cargo-test part_view` | A part draws that did not change |
 | Quick Open | `cargo gc test --release -p app -- --ignored quick_open_keystroke_time --nocapture` | Scoring 100,000 files takes 50 ms or more per keystroke |
-| Command Palette | `cargo gc test --release -p app -- --ignored command_palette_keystroke_time --nocapture` | Filtering the palette menu's commands while typing "toggle word wrap" takes 16 ms or more per keystroke |
+| Command Palette | `cargo gc test --release -p app -- --ignored command_palette_keystroke_time --nocapture` | Filtering the palette menu's commands while typing "toggle word wrap" takes 16 ms or more per keystroke, in an English or a translated window |
 | Branch switch | `cargo gc test --release -p app -- --ignored a_branch_switch_with_many_tabs --nocapture` | 30,000 changed files with 50 tabs open take 16 ms or more at the median |
 | Memory over a session | `port/tools/infra/studio --lane 'port/tools/perf/memory-soak'` with `MODE` browse, typing or all, after `port/tools/macos/package-app` | The window process's footprint over the last 5 rounds is over 1.3 times that of rounds 3 to 7 (`port/notes.md`, issue 116) |
 

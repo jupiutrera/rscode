@@ -1,7 +1,7 @@
 use super::*;
 
 fn command(id: &str, label: &str, category: Option<&str>) -> CommandPick {
-    CommandPick { id: id.into(), label: label.into(), category: category.map(Into::into), description: None }
+    CommandPick { id: id.into(), label: label.into(), alias: None, category: category.map(Into::into), description: None }
 }
 
 fn commands() -> Vec<CommandPick> {
@@ -284,6 +284,68 @@ fn contributed_command_messages() {
     assert_eq!(ids, ["c.valid"]);
 }
 
+fn norwegian() -> Value {
+    let mut pack: Value = serde_json::from_str(include_str!("../../../../../extensions/builtin/language-pack-nb/translations/main.i18n.json")).unwrap();
+    pack["contents"].take()
+}
+
+/// rscode#1994: a command an extension translated is found by its English title too, which shows below the translated
+/// one while the window is not in English (`showAlias`).
+#[test]
+fn a_translated_command_is_found_by_its_english_title() {
+    let extension = extension(serde_json::json!({ "contributes": { "commands": [{
+        "command": "projectManager.listProjectsNewWindow",
+        "title": { "value": "列出项目以在新窗口中打开", "original": "List Projects to Open in New Window" },
+        "category": { "value": "项目管理器", "original": "Project Manager" }
+    }] } }));
+    let find = |filter: &str| {
+        let commands = enabled_commands(&menu(std::slice::from_ref(&extension)), &HashMap::new(), &Commands::default());
+        let mut entries = command_picks(&commands, filter, &CommandsHistory::new(DEFAULT_HISTORY_LENGTH), &mut CommandsTfIdf::default());
+        let Some(PaletteEntry::Pick(pick)) = entries.pop() else { panic!("{filter}: no command") };
+        assert_eq!(pick.label, "项目管理器: 列出项目以在新窗口中打开");
+        (pick.detail, pick.label_highlights, pick.detail_highlights, labels(&entries))
+    };
+    let english = "Project Manager: List Projects to Open in New Window";
+    let translated = crate::nls::test_pack::set(norwegian());
+    assert_eq!(find("pmow"), (Some(english.into()), vec![], vec![0..1, 8..9, 34..35, 46..47], vec![]));
+    assert_eq!(find("打开"), (Some(english.into()), vec![17..19], vec![], vec![]));
+    assert_eq!(find("window projects"), (Some(english.into()), vec![], vec![], vec!["--lignende kommandoer".to_owned()]), "getTfIdfChunk reads the alias");
+    drop(translated);
+    assert_eq!(find("pmow").0, None, "the detail in an English window");
+}
+
+/// commandsQuickAccess.ts `getGlobalCommandPicks`: only a title that is an `ILocalizedString` has an alias, in its
+/// category's original when that has one.
+#[test]
+fn the_alias_is_made_of_the_original_title_and_category() {
+    let command = |id: &str, title: Value, category: Value| serde_json::json!({ "command": id, "title": title, "category": category });
+    let localized = |value: &str, original: &str| serde_json::json!({ "value": value, "original": original });
+    let extension = extension(serde_json::json!({ "contributes": { "commands": [
+        command("both", localized("Kjør", "Run"), localized("Prøve", "Sample")),
+        command("title", localized("Kjør", "Run"), "Sample".into()),
+        command("category", "Run".into(), localized("Prøve", "Sample")),
+        command("same", localized("Run", "Run"), "Sample".into()),
+        { "command": "alone", "title": localized("Kjør", "Run") }
+    ] } }));
+    let aliases: Vec<_> = contributed_commands(&extension).into_iter().map(|item| (item.label(), item.alias)).collect();
+    let expected = [("Prøve: Kjør", Some("Sample: Run")), ("Sample: Kjør", Some("Sample: Run")), ("Prøve: Run", None), ("Sample: Run", None), ("Kjør", Some("Run"))];
+    assert_eq!(aliases, expected.map(|(label, alias)| (label.to_owned(), alias.map(Arc::from))));
+}
+
+/// The workbench's own commands: under a language pack the alias is the label of an English window, which has none.
+#[test]
+fn a_translated_workbench_command_keeps_its_english_label_as_the_alias() {
+    let english = menu(&[]);
+    assert!(english.iter().all(|item| item.alias.is_none()));
+    let _pack = crate::nls::test_pack::set(norwegian());
+    let translated = menu(&[]);
+    assert_eq!(translated.len(), english.len());
+    for (item, english) in translated.iter().zip(&english) {
+        assert_eq!(item.alias.as_deref().unwrap_or(&item.label()), english.label(), "{}", item.id);
+    }
+    assert!(translated.iter().filter(|item| item.alias.is_some()).count() > 1000);
+}
+
 /// terminal.clipboard.contribution.ts registers Paste Selection, an f1 action, only on Linux: the palette lists it
 /// and the Keyboard Shortcuts editor names it.
 #[cfg(target_os = "linux")]
@@ -301,8 +363,7 @@ fn linux_lists_paste_selection() {
 /// pack it keeps its argument, and no row shows a bare `{0}`.
 #[test]
 fn a_language_pack_fills_the_arguments_of_formatted_titles() {
-    let pack: Value = serde_json::from_str(include_str!("../../../../../extensions/builtin/language-pack-nb/translations/main.i18n.json")).unwrap();
-    let _pack = crate::nls::test_pack::set(pack["contents"].clone());
+    let _pack = crate::nls::test_pack::set(norwegian());
     let menu = menu(&[]);
     let label = |id: &str| menu.iter().find(|item| item.id == id).unwrap_or_else(|| panic!("{id}")).label();
     assert_eq!(label("workbench.view.extension.references-view"), "Vis: Vis References");
@@ -312,22 +373,28 @@ fn a_language_pack_fills_the_arguments_of_formatted_titles() {
     assert_eq!(bare, Vec::<String>::new());
 }
 
-// Typing "toggle word wrap" over the whole palette menu: each keystroke filters, scores and sorts every command.
+// Typing "toggle word wrap" over the whole palette menu: each keystroke filters, scores and sorts every command, by its
+// label and in a translated window by its alias too.
 // cargo gc test --release -p app -- --ignored command_palette_keystroke_time --nocapture
 #[test]
 #[ignore]
 fn command_palette_keystroke_time() {
-    let commands: Vec<CommandPick> = menu(&[]).iter().map(|item| CommandPick { id: item.id.clone(), label: strip_icons(&item.label()), category: item.category.clone(), description: item.description.clone() }).collect();
-    let history = CommandsHistory::new(DEFAULT_HISTORY_LENGTH);
-    let mut tf_idf = CommandsTfIdf::default();
-    let query = "toggle word wrap";
-    let start = std::time::Instant::now();
-    for end in 1..=query.len() {
-        command_picks(&commands, &query[..end], &history, &mut tf_idf);
-    }
-    let per_keystroke = start.elapsed() / query.len() as u32;
-    println!("command palette, {} commands: {per_keystroke:?} per keystroke", commands.len());
-    assert!(per_keystroke < std::time::Duration::from_millis(16), "{per_keystroke:?} per keystroke");
+    let time = |window: &str| {
+        let commands: Vec<CommandPick> = menu(&[]).iter().map(|item| CommandPick { id: item.id.clone(), label: strip_icons(&item.label()), alias: item.alias.clone(), category: item.category.clone(), description: item.description.clone() }).collect();
+        let history = CommandsHistory::new(DEFAULT_HISTORY_LENGTH);
+        let mut tf_idf = CommandsTfIdf::default();
+        let query = "toggle word wrap";
+        let start = std::time::Instant::now();
+        for end in 1..=query.len() {
+            command_picks(&commands, &query[..end], &history, &mut tf_idf);
+        }
+        let per_keystroke = start.elapsed() / query.len() as u32;
+        println!("command palette, {window}, {} commands: {per_keystroke:?} per keystroke", commands.len());
+        assert!(per_keystroke < std::time::Duration::from_millis(16), "{window}: {per_keystroke:?} per keystroke");
+    };
+    time("English");
+    let _pack = crate::nls::test_pack::set(norwegian());
+    time("translated");
 }
 
 #[test]
@@ -340,9 +407,10 @@ fn editor_localization_preserves_actions_and_preconditions() {
     }));
     let localized = editor_action_picks(&context);
     assert!(english.iter().map(|p| &p.id).eq(localized.iter().map(|p| &p.id)));
-    assert_eq!(localized.iter().find(|p| p.id == "actions.find").unwrap().label, "Znajdź");
-    assert!(localized.iter().any(|p| p.label == "Zwiń poziom 3"));
-    assert!(localized.iter().any(|p| p.label == "Fold"));
+    // editorExtensions.ts `EditorAction.alias`.
+    let alias = |label: &str| localized.iter().find(|p| p.label == label).unwrap_or_else(|| panic!("{label}")).alias.as_deref();
+    assert_eq!([alias("Znajdź"), alias("Zwiń poziom 3"), alias("Fold")], [Some("Find"), Some("Fold Level 3"), None]);
+    assert!(english.iter().all(|p| p.alias.is_none()));
 }
 
 #[test]
@@ -367,7 +435,7 @@ fn translated_command_tooltips_keep_the_original_only_in_search() {
         "vs/workbench/browser/parts/panel/panelActions": { "openAndClosePanel": "Pokaż lub ukryj panel" }
     }));
     let item = menu(&[]).into_iter().find(|item| item.id == "workbench.action.togglePanel").unwrap();
-    let pick = CommandPick { id: item.id.clone(), label: item.label(), category: item.category, description: item.description };
+    let pick = CommandPick { id: item.id.clone(), label: item.label(), alias: item.alias.clone(), category: item.category, description: item.description };
     assert!(tf_idf_chunk(&pick).ends_with("Pokaż lub ukryj panel (Open/Show and Close/Hide Panel)"));
     let entries = command_picks(&[pick], "", &CommandsHistory::new(DEFAULT_HISTORY_LENGTH), &mut CommandsTfIdf::default());
     assert!(matches!(&entries[0], PaletteEntry::Pick(pick) if pick.tooltip.as_deref() == Some("Pokaż lub ukryj panel")));

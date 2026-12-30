@@ -1713,6 +1713,7 @@
 		},
 		"vs/platform/quickinput/browser/commandsQuickAccess": {
 			"canNotRun": "Det oppstod en feil under kjøring av kommandoen «{0}»",
+			"commandPickAriaLabelWithKeybinding": "{0}, {1}",
 			"morecCommands": "andre kommandoer",
 			"recentlyUsed": "nylig brukt",
 			"removeFromRecentlyUsed": "Fjern fra nylig brukte",

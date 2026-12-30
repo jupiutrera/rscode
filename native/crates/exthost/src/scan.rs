@@ -5,7 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
+
+use crate::language_packs::LocalizedMessages;
 
 #[derive(Clone, Debug)]
 pub struct ScannedExtension {
@@ -81,7 +83,7 @@ fn scan_extension_uncached(folder: &Path, is_builtin: bool) -> anyhow::Result<Sc
     let name = manifest["name"].as_str().ok_or_else(|| anyhow::anyhow!("{} has no name", folder.display()))?;
     let id = format!("{publisher}.{name}");
     if let Some(messages) = crate::language_packs::localized_messages(folder, &id, crate::language_packs::nls()) {
-        replace_nls_placeholders(&mut manifest, &messages);
+        replace_nls_placeholders(&mut manifest, "", false, &messages);
     }
 
     let object = manifest.as_object_mut().expect("package.json is an object");
@@ -117,24 +119,22 @@ pub fn file_uri(path: &Path) -> Value {
     json!({ "$mid": 1, "scheme": "file", "authority": "", "path": path.to_string_lossy(), "query": "", "fragment": "" })
 }
 
-/// Replaces string values of the form `%key%` with the message from package.nls.json,
-/// which is either a string or `{ "message": string, "comment": [...] }`.
-fn replace_nls_placeholders(value: &mut Value, messages: &Map<String, Value>) {
+/// extensionNls.ts `replaceNLStrings`: replaces string values of the form `%key%` with their message. A translated
+/// `title` or `category` of a command becomes an `ILocalizedString`, whose `original` the Command Palette also matches.
+/// `property` is the one `value` is in, `command` whether that is somewhere under a `commands`.
+fn replace_nls_placeholders(value: &mut Value, property: &str, command: bool, messages: &LocalizedMessages) {
     match value {
         Value::String(text) => {
-            if let Some(key) = text.strip_prefix('%').and_then(|rest| rest.strip_suffix('%')) {
-                let message = match messages.get(key) {
-                    Some(Value::String(message)) => Some(message.clone()),
-                    Some(Value::Object(entry)) => entry.get("message").and_then(Value::as_str).map(str::to_owned),
-                    _ => None,
-                };
-                if let Some(message) = message {
-                    *text = message;
-                }
-            }
+            let Some(key) = text.strip_prefix('%').and_then(|rest| rest.strip_suffix('%')) else { return };
+            let Some(message) = messages.message(key) else { return };
+            let original = messages.original(key).filter(|original| command && matches!(property, "title" | "category") && !original.is_empty() && *original != message);
+            *value = match original {
+                Some(original) => json!({ "value": message, "original": original }),
+                None => json!(message),
+            };
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| replace_nls_placeholders(item, messages)),
-        Value::Object(fields) => fields.values_mut().for_each(|field| replace_nls_placeholders(field, messages)),
+        Value::Array(items) => items.iter_mut().for_each(|item| replace_nls_placeholders(item, "", command, messages)),
+        Value::Object(fields) => fields.iter_mut().for_each(|(property, field)| replace_nls_placeholders(field, property, command || property == "commands", messages)),
         _ => {}
     }
 }
@@ -143,12 +143,40 @@ fn replace_nls_placeholders(value: &mut Value, messages: &Map<String, Value>) {
 mod tests {
     use super::*;
 
+    fn localized(mut manifest: Value, translated: Value, defaults: Value) -> Value {
+        let messages = |messages: Value| messages.as_object().unwrap().clone();
+        replace_nls_placeholders(&mut manifest, "", false, &LocalizedMessages { translated: messages(translated), defaults: messages(defaults) });
+        manifest
+    }
+
     #[test]
     fn replaces_string_and_object_messages() {
         let messages = json!({ "a": "Alpha", "b": { "message": "Beta", "comment": ["x"] } });
-        let mut manifest = json!({ "displayName": "%a%", "contributes": { "commands": [{ "title": "%b%" }, { "title": "%missing%" }] } });
-        replace_nls_placeholders(&mut manifest, messages.as_object().unwrap());
-        assert_eq!(manifest, json!({ "displayName": "Alpha", "contributes": { "commands": [{ "title": "Beta" }, { "title": "%missing%" }] } }));
+        let manifest = json!({ "displayName": "%a%", "contributes": { "commands": [{ "title": "%b%" }, { "title": "%missing%" }] } });
+        assert_eq!(localized(manifest, json!({}), messages), json!({ "displayName": "Alpha", "contributes": { "commands": [{ "title": "Beta" }, { "title": "%missing%" }] } }));
+    }
+
+    /// extensionNls.test.ts "Localize Manifest": the titles and categories of commands keep their original beside a
+    /// translation, and nothing else does.
+    #[test]
+    fn translated_command_titles_and_categories_keep_their_original() {
+        let manifest = |title: Value, category: Value, label: &str, configuration: &str| {
+            json!({ "name": "test", "contributes": {
+                "commands": [{ "command": "test.command", "title": title, "category": category, "shortTitle": label }],
+                "authentication": [{ "id": "test.authentication", "label": label }],
+                "configuration": { "title": configuration, "properties": { "test.configuration": { "type": "string", "description": "not important" } } },
+            } })
+        };
+        let template = manifest(json!("%title%"), json!("%category%"), "%label%", "%configuration%");
+        let english = json!({ "title": "Test Command", "category": "Test Category", "label": "Test Authentication", "configuration": "Test Configuration" });
+        let german = json!({ "title": "Befehl test", "category": "Testkategorie", "label": "Testauthentifizierung", "configuration": "Testkonfiguration" });
+        let plain = manifest(json!("Test Command"), json!("Test Category"), "Test Authentication", "Test Configuration");
+        assert_eq!(localized(template.clone(), english.clone(), json!({})), plain, "replaces template strings");
+        assert_eq!(localized(template.clone(), json!({}), english.clone()), plain, "with fallback if not found in translations");
+        assert_eq!(localized(template.clone(), english.clone(), english.clone()), plain, "a translation that is the original");
+        let title = json!({ "value": "Befehl test", "original": "Test Command" });
+        let category = json!({ "value": "Testkategorie", "original": "Test Category" });
+        assert_eq!(localized(template, german, english), manifest(title, category, "Testauthentifizierung", "Testkonfiguration"));
     }
 
     #[test]

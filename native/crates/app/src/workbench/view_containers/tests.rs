@@ -268,6 +268,38 @@ fn testing_draws_contributed_views_as_panes_after_the_test_explorer(cx: &mut Tes
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rscode#1994: under a language pack the commands of an extension's containers and views keep their English titles as
+/// the Command Palette's aliases, in the English title of a built-in container.
+#[gpui::test]
+fn translated_view_commands_keep_their_english_titles(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/extensions/contributed-panes");
+    let extension = scan_extension(&fixture, false).unwrap();
+    let _pack = crate::nls::test_pack::set(serde_json::json!({
+        "vs/platform/action/common/actionCommonCategories": { "view": "Widok" },
+        "vs/workbench/services/views/browser/viewsService": { "show view": "Pokaż {0}", "toggle view": "Przełącz {0}", "focus view": "Fokus na widok {0}" },
+        "vs/workbench/contrib/testing/browser/testing.contribution": { "test": "Testowanie" }
+    }));
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.set_tree_views(std::slice::from_ref(&extension), cx);
+        workbench
+    });
+    workbench.read_with(cx, |workbench, _| {
+        for (id, label, alias) in [
+            ("workbench.view.extension.portPanes", "Widok: Pokaż Port Panes", "View: Show Port Panes"),
+            ("workbench.view.extension.portPanel", "Widok: Przełącz Port Panel", "View: Toggle Port Panel"),
+            ("portPanes.first.focus", "Port Panes: Fokus na widok First", "Port Panes: Focus on First View"),
+            ("portPanes.testView.focus", "Testowanie: Fokus na widok Test Sample", "Testing: Focus on Test Sample View"),
+        ] {
+            let item = workbench.quick_access.menu.iter().find(|item| item.id == id).unwrap_or_else(|| panic!("{id}"));
+            assert_eq!((item.label().as_str(), item.alias.as_deref()), (label, Some(alias)));
+        }
+    });
+}
+
 /// viewsService.ts `registerOpenViewContainerAction`: an extension's side bar container is "View: Show <title>" in the
 /// Command Palette while one of its views is active (`viewContainer.<id>.enabled`).
 #[gpui::test]

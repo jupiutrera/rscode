@@ -76,6 +76,18 @@ pub(super) fn is_generated_container(id: &str) -> bool {
     id.starts_with(GENERATED_PREFIX)
 }
 
+/// The English title of a built-in container extensions can add views to.
+pub(super) fn built_in_container_title(id: &str) -> Option<&'static str> {
+    Some(match id {
+        EXPLORER_CONTAINER => "Explorer",
+        SEARCH_CONTAINER => "Search",
+        SCM_CONTAINER => "Source Control",
+        DEBUG_CONTAINER => "Run and Debug",
+        TESTING_CONTAINER => "Testing",
+        _ => return None,
+    })
+}
+
 /// A view that can move: its id, name, default container and `containerIcon`.
 #[derive(Clone, Copy)]
 pub(super) struct MovableView {
@@ -615,15 +627,13 @@ impl Workbench {
         if let Some(container) = self.tree_views.containers.iter().find(|container| container.id == id) {
             return container.title.clone();
         }
-        match id {
-            EXPLORER_CONTAINER => crate::nls::localize_in(id, "Explorer").into_owned(),
-            SEARCH_CONTAINER => crate::nls::localize_in(id, "Search").into_owned(),
-            SCM_CONTAINER => crate::nls::localize_in(id, "Source Control").into_owned(),
-            DEBUG_CONTAINER => crate::nls::localize_in(id, "Run and Debug").into_owned(),
-            TESTING_CONTAINER => crate::nls::localize_in(id, "Testing").into_owned(),
-            _ if is_generated_container(id) => self.generated_container_view(id).map_or_else(String::new, |view| view.name.into()),
-            _ => self.panel.views.iter().find(|view| view.id == id).map_or_else(String::new, |view| crate::nls::localize_in(id, view.title).into_owned()),
+        if let Some(title) = built_in_container_title(id) {
+            return crate::nls::localize_in(id, title).into_owned();
         }
+        if is_generated_container(id) {
+            return self.generated_container_view(id).map_or_else(String::new, |view| view.name.into());
+        }
+        self.panel.views.iter().find(|view| view.id == id).map_or_else(String::new, |view| crate::nls::localize_in(id, view.title).into_owned())
     }
 
     /// viewPane.ts `calculateTitle`: a view away from its default container is titled after that container too.

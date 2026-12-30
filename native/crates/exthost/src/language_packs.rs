@@ -152,25 +152,49 @@ pub fn resolve_language(packs: &Map<String, Value>, locale: &str) -> Option<Stri
     }
 }
 
-/// `getLocalizedMessages`: the messages `%key%` placeholders take, the defaults of package.nls.json overlaid with
-/// the language pack's `contents.package` for this id, else with `package.nls.<locale>.json` (trying shorter locales).
-pub fn localized_messages(folder: &Path, id: &str, nls: &Nls) -> Option<Map<String, Value>> {
+/// `LocalizedMessages`: the messages `%key%` placeholders take.
+pub struct LocalizedMessages {
+    /// The language pack's or the locale file's messages, which may miss some keys.
+    pub(crate) translated: Map<String, Value>,
+    /// package.nls.json.
+    pub(crate) defaults: Map<String, Value>,
+}
+
+impl LocalizedMessages {
+    pub fn message(&self, key: &str) -> Option<&str> {
+        message(self.translated.get(key).or_else(|| self.defaults.get(key))?)
+    }
+
+    /// The message before its translation.
+    pub fn original(&self, key: &str) -> Option<&str> {
+        message(self.defaults.get(key)?)
+    }
+}
+
+/// An `ITranslations` value: a string or `{ "message": string, "comment": [...] }`.
+fn message(value: &Value) -> Option<&str> {
+    value.as_str().or_else(|| value["message"].as_str())
+}
+
+/// `getLocalizedMessages`: package.nls.json with the language pack's `contents.package` for this id, else with
+/// `package.nls.<locale>.json` (trying shorter locales).
+pub fn localized_messages(folder: &Path, id: &str, nls: &Nls) -> Option<LocalizedMessages> {
     let read = |path: &Path| std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok());
     let defaults_path = folder.join("package.nls.json");
     let translation = nls.translations.get(id).and_then(Value::as_str);
     if let Some(translation) = translation {
-        let mut messages = read(&defaults_path).unwrap_or_default();
-        let bundle = read(Path::new(translation)).unwrap_or_default();
-        if let Some(package) = bundle.get("contents").and_then(|contents| contents.get("package")).and_then(Value::as_object) {
-            messages.extend(package.clone());
-        }
-        return Some(messages);
+        let mut bundle = read(Path::new(translation)).unwrap_or_default();
+        let translated = match bundle.get_mut("contents").and_then(|contents| contents.get_mut("package")).map(Value::take) {
+            Some(Value::Object(package)) => package,
+            _ => Map::new(),
+        };
+        return Some(LocalizedMessages { translated, defaults: read(&defaults_path).unwrap_or_default() });
     }
-    let mut messages = read(&defaults_path)?;
+    let mut messages = LocalizedMessages { translated: Map::new(), defaults: read(&defaults_path)? };
     let mut locale = nls.language.as_str();
     loop {
         if let Some(localized) = read(&folder.join(format!("package.nls.{locale}.json"))) {
-            messages.extend(localized);
+            messages.translated = localized;
             break;
         }
         let Some(index) = locale.rfind('-') else { break };
