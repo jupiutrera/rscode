@@ -98,7 +98,7 @@ impl OpenEditor {
         if self.word_wrap.options().is_some_and(|options| options.viewport_wrapping) {
             return viewport.width.max(self.max_line_width);
         }
-        let zones = self.view_zones.iter().map(|zone| zone.min_width).fold(0., f32::max);
+        let zones = self.max_zone_columns * viewport.char_width;
         viewport.width.max(self.max_line_width + SCROLL_BEYOND_LAST_COLUMN * viewport.char_width + viewport.vertical_scrollbar_width).max(zones)
     }
 
@@ -449,14 +449,17 @@ mod tests {
     fn a_wide_view_zone_scrolls_to_its_end() {
         let mut editor = editor_with("a\nb");
         assert_eq!(editor.scroll_width(VIEWPORT), 400.);
-        let widest = editor.add_wide_view_zone(None, 18., 900.);
-        editor.add_wide_view_zone(Some(Position::new(0, 0)), 18., 500.);
+        let widest = editor.add_wide_view_zone(None, 18., 125.);
+        let narrower = editor.add_wide_view_zone(Some(Position::new(0, 0)), 18., 70.);
         editor.add_view_zone(None, 18.);
         assert_eq!(editor.scroll_width(VIEWPORT), 900.);
+        assert_eq!(editor.scroll_width(Viewport { char_width: 9., ..VIEWPORT }), 1125.);
         editor.set_scroll(0., 1e9, VIEWPORT);
         assert_eq!(editor.scroll.left, 900. - 400.);
         editor.remove_view_zone(widest);
-        assert_eq!(editor.scroll_width(VIEWPORT), 500.);
+        assert_eq!(editor.scroll_width(VIEWPORT), 70. * VIEWPORT.char_width);
+        editor.remove_view_zones([narrower].into_iter());
+        assert_eq!(editor.scroll_width(VIEWPORT), VIEWPORT.width);
         editor.saw_line_width(500.);
         assert_eq!(editor.scroll_width(VIEWPORT), 500. + 4. * 7.2 + 14.);
     }

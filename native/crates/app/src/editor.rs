@@ -34,6 +34,7 @@ mod comment;
 pub(crate) mod cursor;
 pub mod drag_and_drop;
 mod edit;
+pub(crate) mod edit_batch;
 mod utf16_offsets;
 #[cfg(test)]
 pub(crate) use edit::tests::editor as test_editor;
@@ -815,7 +816,7 @@ pub fn push_drawn_char(out: &mut String, c: char, visible: usize, tab_size: usiz
 /// its indent guides, its marker decorations. Every editor of the resource shares it.
 pub struct TextModel {
     pub document: TextDocument,
-    /// Updated with `document.lines` by `OpenEditor::replace`.
+    /// Updated with `document.lines` by `OpenEditor::replace_batch`.
     utf16_offsets: utf16_offsets::Utf16Offsets,
     /// `getVersionId`: 1 when opened, one more per content change.
     pub version_id: u32,
@@ -912,6 +913,8 @@ pub struct OpenEditor {
     /// The widest line drawn so far, in pixels: the content width grows with it and never shrinks.
     max_line_width: f32,
     pub view_zones: Vec<view_zones::ViewZone>,
+    /// linesLayout.ts `getWhitespaceMinWidth`, in columns so a change of font scales the zones with the text.
+    max_zone_columns: f32,
     /// The extension decorations `$trySetDecorations` set on the editor showing this model.
     pub text_decorations: Vec<decoration_types::TextDecoration>,
     /// The model version this editor's cursors and folding regions were last placed in (`sync_with_model`).
@@ -988,7 +991,7 @@ impl OpenEditor {
             let model = model.borrow();
             (model.version_id, word_wrap::WordWrap::new(&model.document.lines, model.document.too_large_for_tokenization))
         };
-        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, last_active: 0, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), word_query: None, value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), reveal_after_layout: None, max_line_width: 0., view_zones: Vec::new(), snippet_session: None, auto_closed: Vec::new(), word_wrap, shaped_lines: RefCell::default(), text_decorations: Vec::new(), injected_text: Vec::new(), hidden_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
+        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, last_active: 0, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), word_query: None, value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), reveal_after_layout: None, max_line_width: 0., view_zones: Vec::new(), max_zone_columns: 0., snippet_session: None, auto_closed: Vec::new(), word_wrap, shaped_lines: RefCell::default(), text_decorations: Vec::new(), injected_text: Vec::new(), hidden_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
         editor.refresh_highlights();
         editor.refresh_folding_ranges();
         editor

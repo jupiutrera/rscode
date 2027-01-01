@@ -2,7 +2,6 @@
 //! models, recomputed when either changes) and diffEditorViewZones.ts `computeRangeAlignment` (the whitespace that
 //! keeps both sides aligned). Drawn by `workbench/diff_editor_view.rs`.
 
-use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -11,7 +10,7 @@ use diff::{DiffAlgorithm, DiffOptions, LineRange, LineRangeMapping, LinesDiff, R
 use gpui::Task;
 
 use crate::editor::folding::tracked;
-use crate::editor::{OpenEditor, Position, SCROLL_BEYOND_LAST_COLUMN, Selection, TextDocument, TextModel, split_query, visible_column};
+use crate::editor::{OpenEditor, Position, SCROLL_BEYOND_LAST_COLUMN, Selection, SharedModel, TextModel, split_query, visible_column};
 
 pub mod unchanged_regions;
 
@@ -91,6 +90,52 @@ pub struct CustomDiff {
     pub inline: bool,
 }
 
+/// Copy the main-thread model in bounded turns, even for one very long line. Keep the worker's line format
+/// so neither side needs a second copy of the file joined with newlines. An edit restarts the snapshot.
+pub async fn diff_snapshot(model: Option<SharedModel>) -> (u32, Vec<String>) {
+    const LINES_PER_TURN: usize = 2048;
+    const BYTES_PER_TURN: usize = 128 * 1024;
+
+    let Some(model) = model else { return (0, vec![String::new()]) };
+    let (mut version, mut copied, mut partial) = (0, Vec::new(), String::new());
+    std::future::poll_fn(move |cx| {
+        let model = model.borrow();
+        let lines = &model.document.lines;
+        if model.version_id != version {
+            version = model.version_id;
+            copied = Vec::with_capacity(lines.len());
+            partial.clear();
+        }
+        let mut budget = BYTES_PER_TURN;
+        for line in lines[copied.len()..].iter().take(LINES_PER_TURN) {
+            if partial.is_empty() && line.len() <= budget {
+                copied.push(line.clone());
+                budget -= line.len();
+            } else {
+                let start = partial.len();
+                let end = line.floor_char_boundary(start + budget);
+                partial.reserve_exact(line.len() - start);
+                partial.push_str(&line[start..end]);
+                if end < line.len() {
+                    break;
+                }
+                copied.push(std::mem::take(&mut partial));
+                budget -= end - start;
+            }
+            if budget == 0 {
+                break;
+            }
+        }
+        if copied.len() == lines.len() {
+            std::task::Poll::Ready((version, std::mem::take(&mut copied)))
+        } else {
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
 /// The diff of the models' versions it was computed for, its ranges moved with the edits up to the versions `shown`.
 pub struct ComputedDiff {
     pub versions: (u32, u32),
@@ -99,28 +144,28 @@ pub struct ComputedDiff {
     /// `IDocumentDiff.identical`.
     pub identical: bool,
     pub diff: LinesDiff,
-    /// `deleted_columns` with the original's version and tab size: the zones are placed on every render.
-    deleted_columns: Cell<Option<(u32, usize, f32)>>,
+    /// renderLines.ts `minWidthInPx`, in columns at the modified editor's tab stops. The worker measures the
+    /// deleted text with the diff. While the ranges follow edits, the last width stays until the next result.
+    pub deleted_columns: f32,
+    pub tab_size: usize,
 }
 
 impl ComputedDiff {
-    /// The diff of two texts of the models' `versions`, their lines ended by `\n`.
-    pub fn of(original: &str, modified: &str, versions: (u32, u32), options: DiffOptions) -> Self {
+    #[cfg(test)]
+    pub fn of(original: &str, modified: &str, versions: (u32, u32), options: DiffOptions, tab_size: usize) -> Self {
         let lines = |text: &str| -> Vec<String> { text.split('\n').map(str::to_owned).collect() };
-        ComputedDiff { versions, shown: versions, options, identical: original == modified, diff: diff::compute_diff(&lines(original), &lines(modified), options), deleted_columns: Cell::default() }
+        Self::compute(&lines(original), &lines(modified), versions, options, tab_size, None)
     }
 
-    /// `deleted_columns` of the diff, measured once for a version of the original.
-    pub fn deleted_columns(&self, original: &TextModel) -> f32 {
-        let (version, tab_size) = (original.version_id, original.document.indentation.tab_size);
-        match self.deleted_columns.get() {
-            Some((of, with, columns)) if (of, with) == (version, tab_size) => columns,
-            _ => {
-                let columns = deleted_columns(&self.diff, &original.document);
-                self.deleted_columns.set(Some((version, tab_size, columns)));
-                columns
-            }
-        }
+    /// A quick diff peek can keep its width across edits of the modified side when the same original lines
+    /// are still deleted. `previous` must be a diff of the same original model.
+    pub fn compute(original: &[String], modified: &[String], versions: (u32, u32), options: DiffOptions, tab_size: usize, previous: Option<&Self>) -> Self {
+        let identical = original == modified;
+        let diff = diff::compute_diff(original, modified, options);
+        let deleted_columns = previous
+            .filter(|old| old.versions.0 == versions.0 && old.shown.0 == versions.0 && old.tab_size == tab_size && deleted_ranges(&old.diff).eq(deleted_ranges(&diff)))
+            .map_or_else(|| deleted_columns(&diff, original, tab_size), |old| old.deleted_columns);
+        ComputedDiff { versions, shown: versions, options, identical, diff, deleted_columns, tab_size }
     }
 
     /// Moves the ranges with the models' edits (`None` for a missing side) as diffEditorDecorations.ts's decorations
@@ -198,6 +243,7 @@ pub struct PendingDiff {
     /// The last ones seen, which a running diff can be behind.
     pub versions: (u32, u32),
     pub options: DiffOptions,
+    pub tab_size: usize,
     /// Past its delay: it finishes before the diff of a later edit starts.
     pub running: bool,
     /// When a running diff fell behind `versions`: the delay of the next one starts there.
@@ -207,12 +253,12 @@ pub struct PendingDiff {
 
 /// After which delay a diff of the models' `versions` starts: at once the first time and after a changed option, else
 /// 200 ms after the last edit. `None` while the shown or the pending one will do.
-pub fn next_diff(shown: Option<&ComputedDiff>, pending: &mut Option<PendingDiff>, versions: (u32, u32), options: DiffOptions, now: Instant) -> Option<Duration> {
-    if shown.is_some_and(|shown| shown.versions == versions && shown.options == options) {
+pub fn next_diff(shown: Option<&ComputedDiff>, pending: &mut Option<PendingDiff>, versions: (u32, u32), options: DiffOptions, tab_size: usize, now: Instant) -> Option<Duration> {
+    if shown.is_some_and(|shown| shown.versions == versions && shown.options == options && shown.tab_size == tab_size) {
         *pending = None;
         return None;
     }
-    if let Some(pending) = pending.as_mut().filter(|pending| pending.options == options) {
+    if let Some(pending) = pending.as_mut().filter(|pending| pending.options == options && pending.tab_size == tab_size) {
         if pending.versions == versions {
             return None;
         }
@@ -221,7 +267,7 @@ pub fn next_diff(shown: Option<&ComputedDiff>, pending: &mut Option<PendingDiff>
             return None;
         }
     }
-    let edited = shown.is_some_and(|shown| shown.options == options);
+    let edited = shown.is_some_and(|shown| shown.options == options && shown.tab_size == tab_size);
     Some(if edited { DIFF_DELAY } else { Duration::ZERO })
 }
 
@@ -478,11 +524,15 @@ pub fn view_zones(diff: &LinesDiff, alignments: &[Alignment], side_by_side: bool
     zones
 }
 
-/// renderLines.ts `minWidthInPx` of `diff`'s inline deleted lines, in typical halfwidth characters: the widest line and
-/// `editor.scrollBeyondLastColumn`; 0 without deleted lines.
-pub fn deleted_columns(diff: &LinesDiff, original: &TextDocument) -> f32 {
-    let lines = diff.changes.iter().filter_map(|change| original.lines.get(change.original.start - 1..change.original.end - 1)).flatten();
-    let widest = lines.map(|line| visible_column(line, usize::MAX, original.indentation.tab_size)).max();
+fn deleted_ranges(diff: &LinesDiff) -> impl Iterator<Item = LineRange> + '_ {
+    diff.changes.iter().map(|change| change.original).filter(|range| !range.is_empty())
+}
+
+/// renderLines.ts `minWidthInPx` in typical halfwidth characters, including `editor.scrollBeyondLastColumn`.
+/// Run on the diff worker's snapshot. A comparison with an empty file can delete the entire original.
+fn deleted_columns(diff: &LinesDiff, original: &[String], tab_size: usize) -> f32 {
+    let lines = deleted_ranges(diff).flat_map(|range| &original[range.start - 1..range.end - 1]);
+    let widest = lines.map(|line| visible_column(line, usize::MAX, tab_size)).max();
     widest.map_or(0., |columns| columns as f32 + SCROLL_BEYOND_LAST_COLUMN)
 }
 
@@ -532,11 +582,27 @@ mod tests {
     }
 
     #[test]
+    fn a_diff_snapshot_yields_for_many_lines_and_for_one_long_line_and_restarts_after_an_edit() {
+        use futures::FutureExt;
+
+        for text in ["short\n".repeat(5000), "漢".repeat(50_000)] {
+            let mut editor = crate::editor::test_editor(&text, "\n");
+            let mut snapshot = std::pin::pin!(diff_snapshot(Some(editor.model.clone())));
+            assert!(snapshot.as_mut().now_or_never().is_none(), "copying the whole original must yield");
+            editor.execute_edits(vec![(Position::new(0, 0), Position::new(0, 0), "new\n".into(), false)], None, crate::editor::EditReason::ApplyEdits);
+            let (version, copied) = futures::executor::block_on(snapshot);
+            assert_eq!(version, editor.text_model().version_id);
+            assert_eq!(copied, editor.document().lines);
+        }
+        assert_eq!(diff_snapshot(None).now_or_never(), Some((0, vec![String::new()])));
+    }
+
+    #[test]
     fn the_changes_stay_in_order_and_on_the_lines_whatever_the_edits_delete() {
         let (original, modified) = ("a\nb\nc\nd\ne\nf\ng\nh", "a\nB\nc\nd\nE\nf\ng\nx\nh");
         let shown = |edits: &[((usize, usize), (usize, usize), &str)]| {
             let (original, mut modified) = (crate::editor::test_editor(original, "\n"), crate::editor::test_editor(modified, "\n"));
-            let mut computed = ComputedDiff::of(&original.document().lines.join("\n"), &modified.document().lines.join("\n"), (1, 1), DiffOptions::default());
+            let mut computed = ComputedDiff::of(&original.document().lines.join("\n"), &modified.document().lines.join("\n"), (1, 1), DiffOptions::default(), 4);
             for &((start_line, start), (end_line, end), text) in edits {
                 modified.execute_edits(vec![(Position::new(start_line, start), Position::new(end_line, end), text.to_owned(), false)], None, crate::editor::EditReason::ApplyEdits);
             }
@@ -599,13 +665,32 @@ mod tests {
         let mut original = crate::editor::test_editor("a long line that stays\n\tdd\n\u{6f22}\u{5b57}\nb", "\n");
         let modified = crate::editor::test_editor("a long line that stays\nb", "\n");
         let text = |editor: &OpenEditor| editor.document().lines.join("\n");
-        let mut computed = ComputedDiff::of(&text(&original), &text(&modified), (1, 1), DiffOptions::default());
-        assert_eq!(computed.deleted_columns(&original.text_model()), 4. + 2. + 4.);
-        assert_eq!(ComputedDiff::of(&text(&modified), &text(&original), (1, 1), DiffOptions::default()).deleted_columns(&modified.text_model()), 0.);
+        let mut computed = ComputedDiff::of(&text(&original), &text(&modified), (1, 1), DiffOptions::default(), 4);
+        assert_eq!(computed.deleted_columns, 4. + 2. + 4.);
+        assert_eq!(ComputedDiff::of(&text(&modified), &text(&original), (1, 1), DiffOptions::default(), 4).deleted_columns, 0.);
 
         original.execute_edits(vec![(Position::new(2, 2), Position::new(2, 2), "\u{6f22}".repeat(8), false)], None, crate::editor::EditReason::ApplyEdits);
         computed.follow(Some(&original.text_model()), Some(&modified.text_model()));
-        assert_eq!(computed.deleted_columns(&original.text_model()), 20. + 4., "measured again after an edit of the original");
+        assert_eq!(computed.deleted_columns, 10., "following edits does not measure text on the UI thread");
+        let updated = ComputedDiff::of(&text(&original), &text(&modified), computed.shown, computed.options, 4);
+        assert_eq!(updated.deleted_columns, 20. + 4., "the next worker result replaces the width");
+    }
+
+    #[test]
+    fn quick_diff_reuses_width_only_for_the_same_deleted_lines_version_and_tab_stops() {
+        let original = "head\n\tdd\ntail";
+        let mut previous = ComputedDiff::of(original, "head\na\ntail", (1, 1), DiffOptions::default(), 4);
+        assert_eq!(previous.deleted_columns, 10.);
+        // A sentinel distinguishes a cache hit from another measurement with the same result.
+        previous.deleted_columns = 123.;
+        let refresh = |original, modified, version, tab_size| {
+            ComputedDiff::compute(&lines(original), &lines(modified), (version, 2), previous.options, tab_size, Some(&previous)).deleted_columns
+        };
+        assert_eq!(refresh(original, "head\nb\ntail", 1, 4), 123.);
+        assert_eq!(refresh(original, "head\nb\ntail", 1, 8), 14.);
+        assert_eq!(refresh("head\n漢漢漢漢\ntail", "head\nb\ntail", 2, 4), 12.);
+        assert_eq!(refresh(original, original, 1, 4), 0.);
+        assert_eq!(refresh(original, "head\n\tdd\nother", 1, 4), 8.);
     }
 
     #[test]

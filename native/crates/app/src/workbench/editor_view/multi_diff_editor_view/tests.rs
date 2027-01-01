@@ -208,7 +208,7 @@ fn a_reveal_waits_for_the_diffs_above_unless_the_list_scrolls(cx: &mut TestAppCo
             let input = workbench.active_multi_diff_mut().unwrap();
             assert!(!input.opening.as_ref().unwrap().waiting && input.cursor.is_none(), "the list shows, the reveal waits");
             let scrolled = input.scroll_top;
-            workbench.diff_computed(owner, crate::diff_editor::ComputedDiff::of("one\ntwo\nthree\nfour", &text, (1, 1), options), cx);
+            workbench.diff_computed(owner, crate::diff_editor::ComputedDiff::of("one\ntwo\nthree\nfour", &text, (1, 1), options, 4), cx);
             scrolled
         });
         assert_eq!(scrolled > 0., scrolls);
@@ -251,7 +251,7 @@ fn a_late_diff_does_not_reveal_over_a_newer_navigation(cx: &mut TestAppContext) 
             if navigates {
                 input.focus(0, ZoneSide::Modified);
             }
-            workbench.diff_computed(owner, crate::diff_editor::ComputedDiff::of("alpha\nbeta", "alpha\nBETA", (1, 1), options), cx);
+            workbench.diff_computed(owner, crate::diff_editor::ComputedDiff::of("alpha\nbeta", "alpha\nBETA", (1, 1), options, 4), cx);
         });
         let active = workbench.read_with(cx, |workbench, _| workbench.editors.active_multi_diff().unwrap().cursor.unwrap().0);
         assert_eq!(active, usize::from(!navigates));
@@ -1241,7 +1241,7 @@ fn the_inline_deleted_lines_scroll_sideways_with_the_modified_editor(cx: &mut Te
 #[gpui::test]
 fn a_long_inline_deleted_line_scrolls_to_its_end(cx: &mut TestAppContext) {
     let (dir, workbench, _receiver, cx) = workbench_in("multi-diff-deleted-end", cx);
-    std::fs::write(dir.join("a.txt"), format!("one\n{}\nthree\n", "d".repeat(300))).unwrap();
+    std::fs::write(dir.join("a.txt"), format!("one\n\t{}\nthree\n", "d".repeat(296))).unwrap();
     std::fs::write(dir.join("b.txt"), "one\nthree\n").unwrap();
     let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
     let draw = |cx: &mut VisualTestContext| {
@@ -1269,5 +1269,16 @@ fn a_long_inline_deleted_line_scrolls_to_its_end(cx: &mut TestAppContext) {
     assert_eq!(left, (304. * viewport.char_width).trunc() - viewport.width.trunc(), "300 columns and `scrollBeyondLastColumn`");
     let end = cx.debug_bounds("multi-diff-deleted-line-0-2").expect("the deleted line 2 of the first file is drawn").right();
     assert!(end <= start + px(viewport.width - viewport.vertical_scrollbar_width), "the end of the deleted line is in view");
+    workbench.update(cx, |workbench, cx| {
+        let file = &mut workbench.active_multi_diff_mut().unwrap().files[0];
+        file.original_editor.as_mut().unwrap().document_mut().indentation.tab_size = 2;
+        file.modified_editor.as_mut().unwrap().document_mut().indentation.tab_size = 8;
+        cx.notify();
+    });
+    draw(cx);
+    workbench.read_with(cx, |workbench, _| {
+        let file = &workbench.editors.active_multi_diff().unwrap().files[0];
+        assert_eq!(file.modified_editor.as_ref().unwrap().scroll_width(viewport), 308. * viewport.char_width, "the modified editor's tab stops");
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }

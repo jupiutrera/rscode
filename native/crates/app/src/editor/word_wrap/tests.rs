@@ -323,7 +323,7 @@ fn a_wide_view_zone_does_not_scroll_a_wrapped_editor() {
     let mut group = editor("function main()", 80);
     let viewport = group.viewport;
     let editor = group.active_mut().unwrap();
-    editor.add_wide_view_zone(None, 18., viewport.width + 900.);
+    editor.add_wide_view_zone(None, 18., 900.);
     assert_eq!(editor.scroll_width(viewport), viewport.width);
 }
 
